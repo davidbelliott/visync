@@ -51,11 +51,11 @@ import {
     arr_eq,
     clamp
 } from './src/util.js';
-import { CH_SHADER_A, CH_SHADER_B } from './src/controller_map.js';
+import { CH_SHADER_A, CH_SHADER_B, CH_SCENE_FG, CH_SCENE_BG } from './src/controller_map.js';
 import { BoxDef } from './src/geom_def.js';
 import { ViewTransform } from './src/view_transform.js';
 import { SteppedView, UPRIGHT_PITCHES } from './src/stepped_rotation.js';
-import { WebsocketController, create_knobs, apply_control_change }
+import { WebsocketController, KnobMixer, NUM_KNOBS, create_knobs }
     from './src/controller.js';
 
 import "./src/normalize.css";
@@ -77,7 +77,6 @@ const MSG_TYPE_ADVANCE_SCENE_STATE = 3;
 const MSG_TYPE_PROMOTION = 4;
 const MSG_TYPE_PROMOTION_GRANT = 5;
 const MSG_TYPE_PITCH_BEND = 7;
-const MSG_TYPE_CONTROL_CHANGE = 8;
 const MSG_TYPE_AUDIO_INFO = 10;
 // Name of the act currently playing (see adapter/message.py's MsgPerformer).
 const MSG_TYPE_PERFORMER = 11;
@@ -135,6 +134,13 @@ const CROSSFADE_BEATS = 16;
 // connection indicator's pulse (see hud_beat_phase), and the outgoing one
 // for the rest: the incoming name lights with the solid glyph on the beat.
 const HUD_BLINK_ON_FRACTION = 0.5;
+// Knobs the footer always shows as in use, as a bitmask over knob indices:
+// the scene select, which main.js binds whatever is showing.
+const SCENE_SELECT_KNOBS = (1 << CH_SCENE_FG) | (1 << CH_SCENE_BG);
+// The footer's per-knob level bars, empty to full (U+2581..U+2588). The
+// lowest is still a visible sliver, so a knob at 0 keeps its place in the row.
+const HUD_KNOB_BARS = ['\u2581', '\u2582', '\u2583', '\u2584',
+    '\u2585', '\u2586', '\u2587', '\u2588'];
 
 // Longest frame delta (seconds) passed to scene animation. rAF stops while
 // the tab/window is hidden, so an unclamped delta can span minutes and blow
@@ -157,7 +163,7 @@ window.addEventListener("load", init);
 
 
 // URL of the relay that carries all top-level messages (sync, beat, scene
-// changes, control changes, ...). Controllers can connect to this same relay.
+// changes, ...). Knob values come in on the controllers' own ports instead.
 // When the page is served on an explicit port (e.g. the vite dev server, from
 // this machine or another on the LAN) we talk to the adapter directly on the
 // same host; otherwise we're behind nginx, which proxies /ws/ to the adapter.
@@ -191,15 +197,6 @@ function connect() {
             const latency = (performance.now() / 1000 - msg.t) / 2;
             context.est_avg_latency = context.est_avg_latency === undefined ? latency :
                 context.est_avg_latency * LATENCY_SMOOTHING + latency * (1 - LATENCY_SMOOTHING);
-            return;
-        }
-
-        // Knob values are continuous state, not events scheduled against the
-        // beat: they want no latency compensation, no ack, and none of the
-        // overlay churn below - with FAKE_KNOB_MOVEMENT they arrive in the
-        // high hundreds per second. Apply and return before all of that.
-        if (type == MSG_TYPE_CONTROL_CHANGE) {
-            apply_control_change(context.knobs, msg.wheel_idx, msg.value);
             return;
         }
 
@@ -447,17 +444,18 @@ class GraphicsContext {
         this.renderer.setSize(window.innerWidth, window.innerHeight);
         this.container.appendChild(this.renderer.domElement);
 
-        // The knobs scenes bind to. Values reach them from two places - a
-        // controller adapter on its own port (apc40_control.py,
-        // debug_control.py, kinect_control.py) via the controller below, and
-        // the relay, which carries the control changes adapter.py forwards
-        // from MIDI hardware and generates for FAKE_KNOB_MOVEMENT (handled in
-        // connect(), on the socket already open for sync/beat). Which one a
-        // value came in on says nothing about what it means, so the knobs live
-        // here and both are just transports into them.
-        // Created before scenes so scenes can bind to them.
+        // The knobs scenes bind to, created before scenes so they can bind.
+        // Two controllers each keep their own copy of the 16 knob values: the
+        // human one (a performer: apc40_control.py, debug_control.py,
+        // kinect_control.py etc., on 8766)
+        // and the bot one (the model in training/,
+        // predict.py on 8767). The mixer sets these knobs from the two each
+        // frame: human while they're turning a knob, easing over to the bot
+        // once they leave it alone.
         this.knobs = create_knobs();
-        //this.controller = new WebsocketController(this, "ws://localhost:8766", this.knobs);
+        this.human_controller = new WebsocketController(this, "ws://localhost:8766");
+        this.bot_controller = new WebsocketController(this, "ws://localhost:8767");
+        this.knob_mixer = new KnobMixer(this.knobs, this.human_controller, this.bot_controller);
         // The shared rotation and zoom every scene reads (knobs 8, 9, 10).
         this.view = new ViewTransform(this.knobs);
         this.stepped_view = new SteppedView();
@@ -513,9 +511,9 @@ class GraphicsContext {
         {
             const to_scene_idx = (norm) => Math.min(this.scenes.size - 1,
                 Math.floor(norm * this.scenes.size));
-            this.knobs.get(14).bind_to(
+            this.knobs.get(CH_SCENE_FG).bind_to(
                 (idx) => this.change_scene(idx, false), to_scene_idx);
-            this.knobs.get(15).bind_to(
+            this.knobs.get(CH_SCENE_BG).bind_to(
                 (idx) => this.change_scene(idx, true), to_scene_idx);
         }
 
@@ -531,6 +529,12 @@ class GraphicsContext {
         this.slots = Array.from({ length: NUM_SLOTS },
             () => ({ scene: undefined, outgoing: undefined, fade: 1 }));
         this.hud_blink_on = false;  // which side of a crossfade the header shows
+        // The footer's knob flags as last drawn (bitmasks, see
+        // update_knob_hud); -1 so the first frame draws it.
+        this.hud_used_knobs = -1;
+        this.hud_auto_knobs = -1;
+        // Bar level per knob as last drawn (index into HUD_KNOB_BARS).
+        this.hud_knob_levels = new Int8Array(NUM_KNOBS).fill(-1);
 
         // Fading scenes render alone into fade_buffer (see render_faded),
         // which this quad then blends over the screen at their opacity. Its
@@ -751,12 +755,60 @@ class GraphicsContext {
         this.update_conn_indicator();
         this.update_stats_hud();
         this.update_crossfades(dt);
+        this.knob_mixer.update(dt);
         this.view.update(dt);
         this.stepped_view.update(dt, this.view, this.stepped_pitch_stops());
         this.for_each_shown_scene((scene) => {
             scene.anim_frame(dt);
             scene.update_zoom();
         });
+        // After the scenes, which mark the shared-view knobs as they read them.
+        this.update_knob_hud();
+    }
+
+    // The footer's knob list, `<nn><bar>` per knob numbered 01-16 as on the
+    // controllers, the bar filled to the knob's value. Grey unless a shown
+    // scene (or the scene select, always) responds to that knob; then the
+    // primary colour while the human holds it, the secondary while it follows
+    // the bot (see KnobMixer). Checked every frame, rewritten only when a
+    // flag or a bar's level changes.
+    update_knob_hud() {
+        let used = SCENE_SELECT_KNOBS;
+        this.for_each_shown_scene((scene) => {
+            for (const idx of scene.used_knobs) {
+                used |= 1 << idx;
+            }
+        });
+        let auto = 0;
+        let levels_changed = false;
+        for (let i = 0; i < NUM_KNOBS; i++) {
+            if (this.knob_mixer.is_auto(i)) {
+                auto |= 1 << i;
+            }
+            const level = Math.min(HUD_KNOB_BARS.length - 1,
+                Math.floor(this.knobs.get(i).cur_val * HUD_KNOB_BARS.length));
+            if (level !== this.hud_knob_levels[i]) {
+                this.hud_knob_levels[i] = level;
+                levels_changed = true;
+            }
+        }
+        if (used === this.hud_used_knobs && auto === this.hud_auto_knobs && !levels_changed) {
+            return;
+        }
+        this.hud_used_knobs = used;
+        this.hud_auto_knobs = auto;
+        const entries = [];
+        for (let i = 0; i < NUM_KNOBS; i++) {
+            const num_str = String(i + 1).padStart(2, '0');
+            const label = num_str + HUD_KNOB_BARS[this.hud_knob_levels[i]];
+            if (!(used & (1 << i))) {
+                entries.push(label);
+                continue;
+            }
+            const owner_class = auto & (1 << i) ? 'secondary' : 'emph';
+            entries.push(`<span class="${owner_class}">${label}</span>`);
+        }
+        document.getElementById('knobs').innerHTML = entries.join(' ');
     }
 
     // Every HUD_STATS_INTERVAL_S, write the frame rate over that window and
@@ -996,7 +1048,7 @@ class GraphicsContext {
     }
 
     // Relay connection state, from connect()'s socket events. Only the relay is
-    // reported: the controller socket on 8766 has nothing listening whenever no
+    // reported: the controller sockets (8766, 8767) have nothing listening whenever no
     // controller adapter is running, which is most of the time, so showing its
     // state would leave the header permanently claiming a problem.
     set_connected(connected) {

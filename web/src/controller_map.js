@@ -28,6 +28,10 @@ export const CH_ZOOM = 10;
 export const CH_SHADER_A = 11;
 export const CH_SHADER_B = 12;
 
+// Scene select for slots 0 (foreground) and 1 (background), bound in main.js.
+export const CH_SCENE_FG = 14;
+export const CH_SCENE_BG = 15;
+
 // A bind_to `transform` mapping a knob's normalized 0..1 value to a signed
 // multiplier in [-2, 2]: the midpoint (0.5) stops a continuous rotation and the
 // extremes spin it at full speed in either direction (-2 * nom_rate .. +2 * nom_rate).

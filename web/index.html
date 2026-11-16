@@ -17,6 +17,11 @@
              (three.js Stats), and a slot in the scene list makes it the
              active slot. -->
              <div id="header" style="display: inline-block"><span class="emph">&gt; </span><span class="emph" id="performer">VISYNC</span> <span class="muted" id="conn">&#x2598;</span>    <span class="muted"># <span id="bpm">-</span>bpm / <span class="clickable" id="fps-toggle"><span id="fps">-</span>fps</span> / <span id="latency">-</span>ms / <span id="mode">imm</span> / <span id="scenes"></span></span></div>
+        <!-- Knob list, <nn><bar> for knobs 01-16, filled by update_knob_hud:
+             the bar fills with the knob's value. Grey unless a shown scene
+             responds to that knob; then orange while the human holds it, blue
+             while it follows the bot. -->
+        <div id="footer"><span class="muted"># <span id="knobs"></span></span></div>
         <script type="module" src="/main.js"></script>
     </body>
 </html>

@@ -6,7 +6,7 @@ Three regions, top to bottom:
 
     PERFORMER | tempo readout | client count        <- status, rewritten in place
     14:23:07.412  BEAT     ch 1                     <- event log, newest at the
-    14:23:07.418  CC       knob 8 -> 0.512             bottom, scrollable
+    14:23:07.418  SYNC     idx 96  (120.0 bpm)         bottom, scrollable
     ...
     space tap  up/down bpm  tab performer  ...      <- key hints, or the prompt
 
@@ -16,7 +16,7 @@ Keys (the status/tempo ones only do anything in --fake mode):
     left/right   hold to nudge the tempo
     tab          prompt for a new performer name; enter sends, esc cancels
     pgup/pgdn    scroll the log; end jumps back to following it
-    s            show/hide the high-rate SYNC and CC lines
+    s            show/hide the high-rate SYNC and AUDIO lines
     ctrl-C       quit
 
 Needs a terminal: adapter.py skips all of this when stdin isn't a tty (under
@@ -33,8 +33,8 @@ from collections import deque
 
 from message import Msg
 
-# Lines of scrollback kept. At ~60 Hz of coalesced CC traffic this is a couple
-# of minutes of history, which is as far back as anyone looks mid-set.
+# Lines of scrollback kept: minutes of history at beat rate, which is as far
+# back as anyone looks mid-set.
 LOG_LINES = 2000
 
 # Redraw rate, in Hz. Only paces the display; nothing waits on it.
@@ -43,18 +43,16 @@ REDRAW_HZ = 20
 # Message types that arrive in the hundreds per second. They are logged like
 # anything else but hidden by default (toggle with 's'), because a log that
 # scrolls a screen every 20 ms shows nothing.
-HIGH_RATE_TYPES = frozenset({Msg.Type.SYNC, Msg.Type.CONTROL_CHANGE,
-                             Msg.Type.AUDIO_INFO})
+HIGH_RATE_TYPES = frozenset({Msg.Type.SYNC, Msg.Type.AUDIO_INFO})
 
 # Short tag and colour for each message type in the log. Colours follow the
 # house palette: beats and scene changes are the ones you watch, so they get
-# the bright hues; clock and knob traffic stays dim.
+# the bright hues; clock and audio traffic stays dim.
 MSG_STYLE = {
     Msg.Type.SYNC:                ('SYNC',    'dim'),
     Msg.Type.BEAT:                ('BEAT',    'cyan'),
     Msg.Type.GOTO_SCENE:          ('SCENE',   'magenta'),
     Msg.Type.ADVANCE_SCENE_STATE: ('ADVANCE', 'yellow'),
-    Msg.Type.CONTROL_CHANGE:      ('CC',      'blue'),
     Msg.Type.POSE:                ('POSE',    'blue'),
     Msg.Type.AUDIO_INFO:          ('AUDIO',   'dim'),
     Msg.Type.PERFORMER:           ('ACT',     'white'),
@@ -85,8 +83,6 @@ def describe(msg):
         return f'scene {msg.scene} -> {"background" if msg.bg else "foreground"}'
     if t == Msg.Type.ADVANCE_SCENE_STATE:
         return f'{msg.steps:+d}'
-    if t == Msg.Type.CONTROL_CHANGE:
-        return f'knob {msg.wheel_idx} -> {msg.value:.3f}'
     if t == Msg.Type.POSE:
         return f'{len(msg.skeletons)} skeleton(s)'
     if t == Msg.Type.AUDIO_INFO:
@@ -100,13 +96,10 @@ def coalesce_key(msg):
     """What makes two consecutive messages the same log line.
 
     The high-rate types carry a different detail every message (a new sync
-    index, a new knob value), so matching on detail would never collapse them
+    index, a new audio level), so matching on detail would never collapse them
     and the log would be nothing but clock traffic. They collapse per stream
-    instead - per knob for CC - with the line showing the newest value and a
-    count. Everything else only collapses when it is an exact repeat, so
+    instead, with the line showing the newest value and a count. Everything else only collapses when it is an exact repeat, so
     distinct beat channels and scene changes each keep their own line."""
-    if msg.msg_type == Msg.Type.CONTROL_CHANGE:
-        return (msg.msg_type, msg.wheel_idx)
     if msg.msg_type in HIGH_RATE_TYPES:
         return (msg.msg_type,)
     return (msg.msg_type, describe(msg))
@@ -195,12 +188,12 @@ class Console:
     def log_msg(self, msg):
         """Record an outgoing message. Called for every broadcast.
 
-        A run of clock/knob traffic rolls up into one line per stream rather
+        A run of clock/audio traffic rolls up into one line per stream rather
         than one line per message: `self._live` holds the open entry for each
         high-rate key, and a discrete event (a beat, a scene change) closes them
         all, so the rolled-up lines stay in the right place in the timeline.
         Matching only the previous entry would never collapse anything, because
-        sync and control changes interleave."""
+        sync and audio info interleave."""
         tag, color = MSG_STYLE.get(msg.msg_type, (f'T{int(msg.msg_type)}', 'white'))
         detail = describe(msg)
         key = coalesce_key(msg)

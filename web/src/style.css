@@ -117,6 +117,18 @@ canvas {
     white-space: pre-wrap;
 }
 
+/* The header's twin along the bottom edge: the knob list (see index.html). */
+#footer {
+    position: fixed;
+    bottom: 0px;
+    left: 0px;
+    width: 100%;
+    padding: 5px;
+    text-align: left;
+    background-color: black;
+    white-space: pre-wrap;
+}
+
 /* Header fields that act when clicked (see index.html). */
 .clickable {
     cursor: pointer;

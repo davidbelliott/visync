@@ -3,7 +3,6 @@ import asyncio
 from collections import deque
 from enum import Enum
 import json
-import math
 import os
 import time
 import serial_asyncio
@@ -27,17 +26,6 @@ NUM_BPM_SAMPLES = 16 * 24
 LOG_MSGS = False
 LOG_SYNC = False
 
-# MIDI control-change values are 7-bit (0..127); we normalize them to [0, 1]
-# before sending so the client deals only in normalized knob values.
-MIDI_CC_MAX = 127.0
-
-# Fake control-change knobs: sinusoids with a period of 4 bars (16 beats),
-# each phase-shifted by one beat. Sent at a fixed high rate (independent of the
-# sync clock) to give the impression of continuous movement.
-FAKE_KNOB_MOVEMENT = True
-FAKE_KNOB_COUNT = 14
-FAKE_KNOB_PERIOD_BEATS = 128
-FAKE_KNOB_UPDATE_HZ = 60
 
 # Interactive tempo control for --fake (see console_ui.py). Up/down step
 # the set tempo by TEMPO_STEP_BPM; left/right scale it by TEMPO_NUDGE_FACTOR
@@ -333,10 +321,6 @@ class RtMidiInputHandler:
             if channel == 15:   # Analog Rytm auto channel
                 if USE_STROBE:
                     strobe_off()
-        elif status & 0xF0 == midiconstants.CONTROL_CHANGE:
-            control_idx = midi_msg[1]
-            control_val = midi_msg[2]
-            ws_msg = MsgControlChange(control_idx, control_val / MIDI_CC_MAX)
 
         if ws_msg != None and LOG_MSGS:
             log_line(str(ws_msg))
@@ -493,12 +477,9 @@ class SerialMidiHandler:
                     self.bytes = []
             elif self.bytes[0] & 0xF0 == midiconstants.CONTROL_CHANGE:
                 self.bytes.append(b)
+                # Read past it to keep the framing; knobs come from the
+                # controller adapters (*_control.py), not the drum machine.
                 if len(self.bytes) == 3:
-                    log_line(f"control change: {self.bytes[1:]}")
-                    control_idx, control_val = self.bytes[1:]
-                    # This channel is used for graphics scene switching
-                    ws_msg = MsgControlChange(control_idx, control_val / MIDI_CC_MAX)
-                    #ws_msg = MsgGotoScene(int(control_val / 5), control_idx > 1)
                     self.bytes = []
             elif self.bytes[0] & 0xF0 == midiconstants.PITCH_BEND:
                 self.bytes.append(b)
@@ -828,25 +809,6 @@ async def main_loop_audio(device, infer_beat=False):
         stream.close()
 
 
-async def main_loop_fake_knob_movement(tempo):
-    """Continuously broadcast fake control-change messages for 16 phase-offset
-    sinusoids, independent of the sync clock, for smooth knob motion."""
-    # The periods are in beats, so they need a tempo to exist first.
-    await tempo.ready.wait()
-    beat_s = 60.0 / tempo.set_bpm
-    start_time = time.time()
-    period_s = [(0.5 + random.random()) * FAKE_KNOB_PERIOD_BEATS * beat_s for i in range(FAKE_KNOB_COUNT)]
-    while True:
-        elapsed = time.time() - start_time
-        for knob in range(FAKE_KNOB_COUNT):
-            phase = 2 * math.pi * (elapsed - knob * beat_s) / period_s[knob]
-            # Normalized [0, 1] value, left unquantized for smooth motion.
-            value = (math.sin(phase) + 1) / 2
-            cc_msg = MsgControlChange(knob, value)
-            broadcast(cc_msg)
-        await asyncio.sleep(1.0 / FAKE_KNOB_UPDATE_HZ)
-
-
 async def main():
     parser = argparse.ArgumentParser(description="Rave MIDI -> web adapter")
     parser.add_argument('-f', '--fake', type=float, nargs='?',
@@ -932,8 +894,6 @@ async def main():
             elif args.fake is not None:
                 tempo = TempoControl(None if args.fake == FAKE_TAP_TEMPO else args.fake)
                 t1 = tg.create_task(main_loop_fake(tempo, cycle=args.cycle))
-                if FAKE_KNOB_MOVEMENT:
-                    t_knobs = tg.create_task(main_loop_fake_knob_movement(tempo))
                 have_midi_beat = True
 
             if args.audio is not None:

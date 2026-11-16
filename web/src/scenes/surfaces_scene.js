@@ -82,7 +82,7 @@ export class SurfacesScene extends Scene {
     anim_frame(dt) {
         // Tumble about rot_vec (re-randomised on beats) as the shared view
         // yaw turns (see TUMBLE_PER_YAW).
-        const turn = this.context.view.yaw_delta * TUMBLE_PER_YAW;
+        const turn = this.view_yaw_delta() * TUMBLE_PER_YAW;
         this.base_group.rotation.x += this.rot_vec.x * turn;
         this.base_group.rotation.y += this.rot_vec.y * turn;
         this.base_group.rotation.z += this.rot_vec.z * turn;

@@ -10,6 +10,7 @@ import {
     arr_eq,
     clamp
 } from '../util.js';
+import { CH_ROT_X, CH_ROT_Y, CH_ZOOM } from '../controller_map.js';
 
 // MIDI clock: 24 sync messages per quarter note (the standard rate, which
 // the adapter's clock also uses). Always one beat per quarter note: scenes
@@ -41,12 +42,17 @@ export class Scene extends THREE.Scene {
         // [ISOMETRIC_TILT] to lock it), which limit the shared stepped view's
         // while it shows (see SteppedView); null for scenes that don't use it.
         this.stepped_pitches = null;
+        // Knob indices this scene responds to, for the HUD's knob bar: added
+        // by bind, bind_zoom and the shared-view accessors below as the
+        // scene uses them.
+        this.used_knobs = new Set();
     }
 
     // Bind one of the context's knobs to a scene property. `apply` receives
     // the transformed (default: normalized 0..1) value, and is invoked whenever
     // the knob's value changes (see Knob.bind_to).
     bind(knob_idx, apply, transform) {
+        this.used_knobs.add(knob_idx);
         this.context.knobs.get(knob_idx).bind_to(apply, transform);
     }
 
@@ -55,20 +61,34 @@ export class Scene extends THREE.Scene {
     // scene rotates (or quantise it with a SteppedRotation). Axes a scene
     // doesn't read stay locked.
     view_yaw(scale = 1) {
+        this.used_knobs.add(CH_ROT_Y);
         return this.context.view.yaw * scale;
     }
 
     view_pitch(scale = 1) {
+        this.used_knobs.add(CH_ROT_X);
         return this.context.view.pitch * scale;
+    }
+
+    // The shared yaw's change over this frame, rad, for scenes that turn by
+    // it rather than to it (surfaces).
+    view_yaw_delta() {
+        this.used_knobs.add(CH_ROT_Y);
+        return this.context.view.yaw_delta;
     }
 
     // The shared stepped view (see SteppedView), rad: add the scene's
     // YAW_BASE to the yaw.
     stepped_yaw() {
+        this.used_knobs.add(CH_ROT_Y);
         return this.context.stepped_view.yaw;
     }
 
     stepped_pitch() {
+        // A pitch-locked scene reads the pitch but the knob can't move it.
+        if (this.stepped_pitches !== null && this.stepped_pitches.length > 1) {
+            this.used_knobs.add(CH_ROT_X);
+        }
         return this.context.stepped_view.pitch;
     }
 
@@ -77,6 +97,7 @@ export class Scene extends THREE.Scene {
     // zoom, so call this once the camera is set up); the shared factor
     // scales it.
     bind_zoom(base_zoom = this.camera.zoom) {
+        this.used_knobs.add(CH_ZOOM);
         this.zoom_base = base_zoom;
     }
 

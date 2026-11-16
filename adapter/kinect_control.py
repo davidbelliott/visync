@@ -5,8 +5,8 @@ runs MediaPipe Pose on them, and broadcasts four normalized control-change
 knobs derived from the tracked body (averaged across everyone in frame, up
 to MAX_PEOPLE):
 
-    knob 8  - left/right "steering" turn of the two hands         (hand yaw)
-    knob 9  - nodding the head up / down                        (head pitch)
+    knob 0  - left/right "steering" turn of the two hands         (hand yaw)
+    knob 1  - nodding the head up / down                        (head pitch)
     knob 3  - distance between the two hands
     knob 4  - height of the hands above the ground
 
@@ -103,8 +103,8 @@ IR_CLAHE_TILE_GRID = 8
 # client maps a control-change `wheel_idx` straight onto the knob of the same
 # index. Knobs 3 and 4 are what the yellow-robot scene binds (x / y spread),
 # which lines up with hand distance / hand height.
-YAW_WHEEL_IDX = 8     # wrist-to-wrist "bar" rotation about the vertical axis
-PITCH_WHEEL_IDX = 9   # head nod up / down
+YAW_WHEEL_IDX = 0     # wrist-to-wrist "bar" rotation about the vertical axis
+PITCH_WHEEL_IDX = 1   # head nod up / down
 HAND_DIST_WHEEL_IDX = 3
 HAND_HEIGHT_WHEEL_IDX = 4
 

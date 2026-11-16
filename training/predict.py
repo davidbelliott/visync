@@ -9,9 +9,9 @@ a live input -- and then broadcast in step with the audible playback position.
 
 Run:
     .venv/bin/python predict.py "training_data/Some Other Track.flac" \
-        training_data/models/energy.npz --knob 10
+        training_data/models/energy.npz --knob 2
 
-Knob 10 is CH_ZOOM in web/src/controller_map.js.
+Knob 2 is CH_ZOOM in web/src/controller_map.js.
 
 Two things this is NOT. It is not live input: features are standardized against
 the whole file's statistics, so a real-time version has to z-score against a
@@ -187,8 +187,8 @@ def main():
         description='Play a track and drive a knob from a fitted model.')
     parser.add_argument('audio')
     parser.add_argument('model')
-    parser.add_argument('--knob', type=int, default=10,
-                        help='knob index to drive (default 10 = CH_ZOOM)')
+    parser.add_argument('--knob', type=int, default=2,
+                        help='knob index to drive (default 2 = CH_ZOOM)')
     parser.add_argument('--stretch', action='store_true', default=True,
                         help='rescale the output to fill 0..1 (default on)')
     parser.add_argument('--no-stretch', dest='stretch', action='store_false')

@@ -120,6 +120,11 @@ const FILL_OPACITY = 0.5;
 // the viewer.
 const YAW_BASE = Math.PI / 4;
 const PITCH_BASE = ISOMETRIC_TILT;
+// How far the figure is raised in base_group, world units, so y = 0 (and the
+// view's pivot) bisects it: about its body cube's centre it spans its foot
+// spikes' tips (y = -7.5) to its finger tops (+4.5) with the hands at the
+// middle of their swing.
+const FIGURE_LIFT = 1.5;
 
 export class CubemanScene extends Scene {
     constructor(context) {
@@ -146,6 +151,11 @@ export class CubemanScene extends Scene {
         this.full_beat_clock = new BeatClock(this);
 
         this.base_group = new THREE.Group();
+        // The figure (body, feet, hands and its sparks), lifted to centre it
+        // (see FIGURE_LIFT); base_group carries the view rotation.
+        this.figure_group = new THREE.Group();
+        this.figure_group.position.y = FIGURE_LIFT;
+        this.base_group.add(this.figure_group);
         this.bg = new TunnelMovementBackground(this);
 
         this.vibe_ampl = 0;
@@ -155,7 +165,7 @@ export class CubemanScene extends Scene {
         this.front_speaker.add(make_wireframe_circle(0.7, 32, "white"));
         this.front_speaker.position.z = 3;
         this.cube.add(this.front_speaker);
-        this.base_group.add(this.cube);
+        this.figure_group.add(this.cube);
         this.feet = [
             create_instanced_cube([3, 1.5, 6], "white", true, FILL_COLOR, FILL_OPACITY),
             create_instanced_cube([3, 1.5, 6], "white", true, FILL_COLOR, FILL_OPACITY)];
@@ -174,7 +184,7 @@ export class CubemanScene extends Scene {
                 }
             }
             f.position.copy(this.feet_base_pos[i]);
-            this.base_group.add(f);
+            this.figure_group.add(f);
         });
 
         this.lasers = [];
@@ -202,13 +212,13 @@ export class CubemanScene extends Scene {
             this.lasers.push(laser);
             h.add(laser);
             h.position.copy(this.hands_base_pos[i]);
-            this.base_group.add(h);
+            this.figure_group.add(h);
         });
         this.flicker_frames = 3;
 
         // Sparks (SparkPool, toggling with the hi-hats).
         this.spark_pool = new SparkPool(this, () => new Spark(0.3, "white", [0, 1]), 64);
-        this.base_group.add(this.spark_pool);
+        this.figure_group.add(this.spark_pool);
 
         this.buffer = new THREE.WebGLRenderTarget(width, height, {});
 

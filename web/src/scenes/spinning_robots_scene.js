@@ -32,7 +32,10 @@ const MAX_SPREAD = 8;
 // center sits BODY_BASE_Y above the robot origin; arms and shoes hang off the
 // torso, so the body bob shifts every part (the shoes ride the bob too).
 const ARM_BASE_Y = 0.0;             // arm center y, relative to torso center
-const BODY_BASE_Y = 1.0;            // torso center y, relative to robot origin
+// Torso center y, relative to robot origin. Relative to the torso center the
+// standing robot spans the shoe soles (FOOT_BASE_Y - 0.5 = -3.5) to the head
+// top (+3.0), so 0.25 puts y = 0 exactly halfway at rest (bob 0, no throw).
+const BODY_BASE_Y = 0.25;
 const FOOT_BASE_Y = -3.0;           // shoe center y, relative to torso center
 const FOOT_BASE_Z = 0.0;            // shoe center z, relative to torso center
 const THROW_HEIGHT = 8.0;           // peak spinner height above the arm mid-throw
@@ -94,7 +97,7 @@ const WHITE = new THREE.Color('white');
 
 export class SpinningRobotsScene extends Scene {
     constructor(context) {
-        super(context);
+        super(context, 'batons');
 
         // The shared view rotation turns and tilts the grid in eased steps:
         // yaw every 45 deg, pitch between -35.26, 0 and +35.26 deg.

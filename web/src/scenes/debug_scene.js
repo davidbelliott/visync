@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { Scene } from './scene.js';
+import { NUM_KNOBS } from '../controller.js';
 
-const NUM_DIALS = 16;
+// One dial per knob, in rows of COLS.
+const NUM_DIALS = NUM_KNOBS;
 const COLS = 4;
 const ROWS = NUM_DIALS / COLS;
 
@@ -281,8 +283,8 @@ function db_to_y(db) {
     return clamp01((db - AUDIO_DB_MIN) / (AUDIO_DB_MAX - AUDIO_DB_MIN)) * AUDIO_FULL_SCALE_H;
 }
 
-// Debug scene: a grid of 16 round dials showing the live (normalized) values of
-// MIDI knobs 1-16, driven through the standard knob -> property binding path.
+// Debug scene: a grid of round dials showing the live (normalized) values of
+// knobs 1-8, driven through the standard knob -> property binding path.
 export class DebugScene extends Scene {
     constructor(context) {
         super(context, 'debug');

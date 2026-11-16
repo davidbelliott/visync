@@ -3,7 +3,7 @@
     --bg-2: #051717;
     --bg-1-translucent: rgba(0, 0, 0, 0.8);
     --primary: orange;
-    --secondary: lightblue;
+    --secondary: cyan;
     --glow: rgba(100, 100, 100, 0.8);
     --base-light: white;
     --base-med: lightgray;
@@ -117,7 +117,10 @@ canvas {
     white-space: pre-wrap;
 }
 
-/* The header's twin along the bottom edge: the knob list (see index.html). */
+/* The header's twin along the bottom edge: the knob list (see index.html).
+   One line, laid out to a whole number of cells per knob (layout_knob_hud in
+   main.js), so it never wraps; anything a font quirk pushes past the edge is
+   clipped. */
 #footer {
     position: fixed;
     bottom: 0px;
@@ -126,7 +129,8 @@ canvas {
     padding: 5px;
     text-align: left;
     background-color: black;
-    white-space: pre-wrap;
+    white-space: pre;
+    overflow: hidden;
 }
 
 /* Header fields that act when clicked (see index.html). */

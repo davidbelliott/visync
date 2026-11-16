@@ -14,14 +14,12 @@ import {
     rand_int,
     clamp,
     arr_eq,
-    make_wireframe_cube,
     make_wireframe_cylinder,
     create_instanced_cube,
     make_wireframe_circle,
     create_instanced_cube_templates,
     ShaderLoader,
-    Spark,
-    BeatClock
+    Spark
 } from '../util.js';
 import { SparkPool } from '../components/spark_pool.js';
 
@@ -56,14 +54,23 @@ const TUBE_MAX_LEN = 768;
 // lockstep (the original 39000-index offsets).
 const TUBE_HEAD_SPACING = 39000 / IDX_PER_RING;
 
-// Kick outline tracers (as in the vector field scene): a faded copy of the
-// expanding outline is dropped every OUTLINE_TRACER_INTERVAL beats and fades
-// out over OUTLINE_TRACER_LIFETIME beats, leaving a short echo trail behind
-// the expansion. Beat-relative so the trail spacing scales with tempo.
+// Kick outlines: every kick starts its own outline cube, which holds for
+// OUTLINE_HOLD_BEATS, then grows to twice its size while fading out over
+// OUTLINE_EXPAND_BEATS. Kicks in quick succession overlap, sending out
+// nested cubes. MAX_OUTLINES are kept in a ring (the oldest is reused): 8
+// covers kicks on every 16th note (at most 5 alive at once) with room spare.
+const OUTLINE_HOLD_BEATS = 0.1;
+const OUTLINE_EXPAND_BEATS = 1.0;
+const MAX_OUTLINES = 8;
+// Kick outline tracers (as in the vector field scene): each live outline
+// drops a faded copy of itself every OUTLINE_TRACER_INTERVAL beats, which
+// fades out over OUTLINE_TRACER_LIFETIME beats, leaving a short echo trail
+// behind the expansion. Beat-relative so the trail spacing scales with
+// tempo. The tracer ring holds enough for every outline's trail at once.
 const OUTLINE_TRACER_INTERVAL = 1 / 32;
 const OUTLINE_TRACER_LIFETIME = 1 / 4;
-const OUTLINE_TRACER_COUNT =
-    Math.ceil(OUTLINE_TRACER_LIFETIME / OUTLINE_TRACER_INTERVAL) + 1;
+const OUTLINE_TRACER_COUNT = MAX_OUTLINES *
+    (Math.ceil(OUTLINE_TRACER_LIFETIME / OUTLINE_TRACER_INTERVAL) + 1);
 // Fill point light for the underside, which the key (directional, from +y)
 // and the existing point light (above, behind) never reach; both rotate with
 // the assembly, so the dark side is always its -y faces. Half the existing
@@ -195,7 +202,6 @@ export class CubeTubesScene extends Scene {
         this.camera = this.cam_orth;
 
         this.clear();
-        this.beat_clock = new BeatClock(this);
 
         this.base_group = new THREE.Group();
 
@@ -290,31 +296,26 @@ export class CubeTubesScene extends Scene {
                 }
         });
 
-        this.cubes = [];
-        this.cube_wireframe = new THREE.Group();
-        for (let i = 1; i < 2; i++) {
-            for (let j = 1; j < 2; j++) {
-                for (let k = 1; k < 2; k++) {
-                    //if ((i + j + k) % 2 == 0) {
-                        const c = make_wireframe_cube(
-                            [OUTLINE_SIZE, OUTLINE_SIZE, OUTLINE_SIZE], "white");
-                        c.position.set((i - 1) * 8, (j - 1) * 8, (k - 1) * 8);
-                        c.material.transparent = true;
-                        c.material.opacity = OUTLINE_OPACITY;
-                        this.cube_wireframe.add(c);
-                        this.cubes.push(c);
-                    //}
-                }
-            }
-        }
-
-        this.base_group.add(this.cube_wireframe);
-
-        // Outline tracers: a ring of instanced wireframe cubes under
-        // base_group (so the trail turns with the assembly). Each slot holds a
-        // snapshot of the outline's scale and opacity, faded by age.
         const [outline_wire_template] = create_instanced_cube_templates(
             OUTLINE_SIZE, OUTLINE_SIZE, OUTLINE_SIZE);
+
+        // Kick outlines: a ring of instanced wireframe cubes under base_group
+        // (so they turn with the assembly), hidden (zero scale) until a kick
+        // starts one. outline_birth: each slot's kick time on beat_time;
+        // outline_last_tracer: when it last dropped a tracer.
+        this.outlines = new InstancedGeometryCollection(
+            this.base_group, outline_wire_template, 'Lines', MAX_OUTLINES);
+        for (let i = 0; i < MAX_OUTLINES; i++) {
+            this.outlines.create_geom(new THREE.Vector3(), WHITE, ZERO_SCALE, null, 0);
+        }
+        this.outline_birth = new Float32Array(MAX_OUTLINES).fill(-Infinity);
+        this.outline_last_tracer = new Float32Array(MAX_OUTLINES).fill(-Infinity);
+        this.next_outline = 0;
+        this.outline_scale = new THREE.Vector3();
+
+        // Outline tracers: another ring of instanced wireframe cubes under
+        // base_group. Each slot holds a snapshot of an outline's scale and
+        // opacity, faded by age.
         this.outline_tracers = new InstancedGeometryCollection(
             this.base_group, outline_wire_template, 'Lines', OUTLINE_TRACER_COUNT);
         this.tracer_birth = new Float32Array(OUTLINE_TRACER_COUNT).fill(-Infinity);
@@ -324,9 +325,7 @@ export class CubeTubesScene extends Scene {
                 ZERO_SCALE, null, 0);
         }
         this.next_tracer = 0;
-        this.beat_time = 0;             // beats elapsed, for tracer ages
-        this.last_tracer_beat = -Infinity;
-        this.tracer_scale = new THREE.Vector3();
+        this.beat_time = 0;     // beats elapsed while shown, for outline/tracer ages
 
         this.add(this.base_group);
 
@@ -380,22 +379,9 @@ export class CubeTubesScene extends Scene {
         // Update sparks
         this.spark_pool.anim_frame(dt);
 
-        // Handle expanding outline
-        {
-            const beats_per_expansion = 1.0;
-            let frac = 1;
-            if (this.beat_clock.running) {
-                const t = this.beat_clock.getElapsedBeats();
-                frac = clamp(t / beats_per_expansion - 0.1, 0, 1);
-            }
-            const opacity = OUTLINE_OPACITY * (1.0 - frac);
-            const scale = 1 + 1 * frac;
-            for (const c of this.cubes) {
-                c.material.opacity = opacity;
-                c.scale.setScalar(scale);
-            }
-            this.update_outline_tracers(dt * beats_per_sec, opacity, scale);
-        }
+        this.beat_time += dt * beats_per_sec;
+        this.update_outlines();
+        this.update_outline_tracers();
     }
 
     // Advance the tube segments by dt seconds and set each tube's draw range
@@ -414,20 +400,44 @@ export class CubeTubesScene extends Scene {
         }
     }
 
-    // Drop a tracer of the outline every OUTLINE_TRACER_INTERVAL beats while
-    // it is visible, then fade every tracer by age. d_beats: beats this frame;
-    // opacity/scale: the outline's current values.
-    update_outline_tracers(d_beats, opacity, scale) {
-        this.beat_time += d_beats;
-        if (opacity > 0 &&
-                this.beat_time - this.last_tracer_beat >= OUTLINE_TRACER_INTERVAL) {
-            const i = this.next_tracer;
-            this.next_tracer = (i + 1) % OUTLINE_TRACER_COUNT;
-            this.last_tracer_beat = this.beat_time;
-            this.tracer_birth[i] = this.beat_time;
-            this.tracer_opacity[i] = opacity;
-            this.outline_tracers.set_scale(i, this.tracer_scale.setScalar(scale));
+    // Start a new outline at the current beat time, reusing the oldest slot.
+    start_outline() {
+        const i = this.next_outline;
+        this.next_outline = (i + 1) % MAX_OUTLINES;
+        this.outline_birth[i] = this.beat_time;
+        this.outline_last_tracer[i] = -Infinity;
+    }
+
+    // Size and fade every outline by its age (see OUTLINE_HOLD_BEATS), and
+    // have each visible one drop a tracer of itself every
+    // OUTLINE_TRACER_INTERVAL beats.
+    update_outlines() {
+        for (let i = 0; i < MAX_OUTLINES; i++) {
+            const age = this.beat_time - this.outline_birth[i];
+            const frac = clamp(
+                (age - OUTLINE_HOLD_BEATS) / OUTLINE_EXPAND_BEATS, 0, 1);
+            const opacity = OUTLINE_OPACITY * (1 - frac);
+            if (opacity <= 0) {
+                this.outlines.set_scale(i, ZERO_SCALE);
+                continue;
+            }
+            const scale = this.outline_scale.setScalar(1 + frac);
+            this.outlines.set_scale(i, scale);
+            this.outlines.set_color(i, WHITE, opacity);
+
+            if (this.beat_time - this.outline_last_tracer[i] >= OUTLINE_TRACER_INTERVAL) {
+                this.outline_last_tracer[i] = this.beat_time;
+                const k = this.next_tracer;
+                this.next_tracer = (k + 1) % OUTLINE_TRACER_COUNT;
+                this.tracer_birth[k] = this.beat_time;
+                this.tracer_opacity[k] = opacity;
+                this.outline_tracers.set_scale(k, scale);
+            }
         }
+    }
+
+    // Fade every tracer by its age.
+    update_outline_tracers() {
         for (let i = 0; i < OUTLINE_TRACER_COUNT; i++) {
             const age = this.beat_time - this.tracer_birth[i];
             const fade = clamp(1 - age / OUTLINE_TRACER_LIFETIME, 0, 1);
@@ -435,16 +445,12 @@ export class CubeTubesScene extends Scene {
         }
     }
 
-    handle_sync(t, bpm, beat) {
-        this.beat_clock.updateBPM(bpm);
-    }
-
     handle_beat(t, channel) {
         this.spark_pool.handle_beat(t, channel);
         const delay = this.get_beat_delay();
         setTimeout(() => {
             if (channel == 1) {
-                this.beat_clock.start();
+                this.start_outline();
             } else if (channel == 4) {
                 this.create_spark();
             }

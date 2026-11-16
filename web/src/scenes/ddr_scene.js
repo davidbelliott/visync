@@ -22,7 +22,15 @@ const BODY_COLOR = new THREE.Color("red");
 // so the flip reads as part of the wind-up instead of a snap.
 const CLAP_DIR_TRANSITION_BEATS = 1;
 const ARROW_VEL = 5;
-const ARROW_TOP_Y = 1.27;
+// Robot height in base_group, world units. The model (ddr-robot.glb) spans
+// its foot soles at y = -3 to its body top at +1.25 standing at rest, so
+// 0.875 puts y = 0 exactly halfway.
+const ROBOT_SOLE_Y = -3;
+const ROBOT_Y = 0.875;
+// Depth (world units, down from base_group's origin) the arrows rise to and
+// slide along: 0.27 under the robots' soles, which leaves the arrow model's
+// ~0.25 thickness just clear below the feet.
+const ARROW_TOP_Y = 0.27 - (ROBOT_Y + ROBOT_SOLE_Y);
 // Per-frame scratch for the robot's and arrows' anim_frame (only ever used
 // within one call, never kept), so a frame allocates nothing.
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -312,7 +320,7 @@ export class DDRScene extends Scene {
                         const robot = new DDRRobot(
                             gltf_scene.scene.getObjectByName("robot"),
                             this.fill_mat, this.wireframe_mat);
-                        robot.position.set(i * this.spacing, 2, j * this.spacing);
+                        robot.position.set(i * this.spacing, ROBOT_Y, j * this.spacing);
                         robot.position.add(offset);
                         this.base_group.add(robot);
                         this.robots.push(robot);

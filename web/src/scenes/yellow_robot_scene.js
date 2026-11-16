@@ -27,6 +27,11 @@ const MAX_SPREAD = 8;
 // orthogonally.
 const YAW_BASE = Math.PI + Math.PI / 4 + Math.PI / 2;
 const PITCH_BASE = ISOMETRIC_TILT;
+// How far below its origin the robot's middle sits, world units: standing at
+// rest it spans its foot soles (y = -3.25) to its head top (+2.25). The robot
+// is placed each frame so that point stays at the scene origin as it turns,
+// so y = 0 bisects it at every yaw and pitch.
+const ROBOT_MID_DROP = 0.5;
 
 export class YellowRobotScene extends Scene {
     constructor(context) {
@@ -50,13 +55,12 @@ export class YellowRobotScene extends Scene {
         //this.add(this.tesseract_group);
 
         // The dancing robot grid is a self-contained component. Its grid size
-        // and spacing are driven live by MIDI knobs 3, 4 and 5 (see below).
+        // and spacing are driven live by MIDI knobs 3 and 4 (see below).
         this.robot = new YellowRobot({
             spread_x: 0,
             spread_y: 0,
             n_per_side: 9,
         });
-        this.robot.position.y = 0.5;
         this.add(this.robot);
 
         // MIDI knob 3 -> x spacing, knob 4 -> y spacing (0..MAX_SPREAD),
@@ -86,6 +90,10 @@ export class YellowRobotScene extends Scene {
 
         this.robot.rotation.x = this.stepped_pitch();
         this.robot.rotation.y = YAW_BASE + this.stepped_yaw();
+        // Turn about the robot's middle, not its origin (see ROBOT_MID_DROP).
+        // Scene only forwards anim_frame to direct children, so the robot
+        // can't sit in an offset pivot group.
+        this.robot.position.set(0, ROBOT_MID_DROP, 0).applyEuler(this.robot.rotation);
 
         // Drive the robot grid's dance (and any other child components).
         super.anim_frame(dt);

@@ -26,9 +26,9 @@ WS_HUMAN_PORT = 8766
 # Bot controller's port (see training/predict.py).
 WS_BOT_PORT = 8767
 
-# Knobs 0..KNOB_COUNT-1 move. 14 leaves knobs 14/15 (fg/bg scene select) alone,
+# Knobs 0..KNOB_COUNT-1 move. 6 leaves knobs 6/7 (fg/bg scene select) alone,
 # so the scenes on screen stay put while their knobs drift.
-KNOB_COUNT = 14
+KNOB_COUNT = 6
 
 # Nominal sinusoid period, beats: 32 bars, so the drift reads as slow
 # background motion. Each knob's period is randomised to 0.5..1.5x this so they

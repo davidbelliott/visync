@@ -16,9 +16,9 @@ UPDATE_HZ = 60
 
 # Knob indices to drive. The WebsocketController on the client maps a
 # control-change `wheel_idx` straight onto its knob of the same index, and the
-# yellow-robot scene binds knobs 3 (x spread) and 4 (y spread).
-X_WHEEL_IDX = 8
-Y_WHEEL_IDX = 9
+# defaults are the shared view's yaw (knob 0) and pitch (knob 1).
+X_WHEEL_IDX = 0
+Y_WHEEL_IDX = 1
 
 
 # Connected viewer clients (mirrors adapter.py).

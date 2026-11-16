@@ -3,9 +3,9 @@ const MSG_TYPE_CONTROL_CHANGE = 8;
 // Message type for a full pose skeleton (see adapter/message.py's MsgPose).
 const MSG_TYPE_POSE = 9;
 
-// Knobs the app exposes, numbered like apc40_control.py: 0-7 are the track
-// faders, 8-15 the top device knobs.
-export const NUM_KNOBS = 16;
+// Knobs the app exposes, numbered like apc40_control.py: the eight top
+// device knobs (assignments in controller_map.js).
+export const NUM_KNOBS = 8;
 
 export class Knob {
     // A knob holds a single normalized value in the range [0, 1]. Scenes decide
@@ -51,7 +51,7 @@ export function apply_control_change(knobs, wheel_idx, value) {
     });
 }
 
-// One controller's view of the 16 knobs, fed by an adapter over its own
+// One controller's view of the 8 knobs, fed by an adapter over its own
 // WebSocket (reconnecting indefinitely so the adapter can come and go). It only
 // records values and when each knob last moved; KnobMixer decides what reaches
 // the app's knobs.

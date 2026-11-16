@@ -1,8 +1,8 @@
 // The shared view transform: one rotation and one zoom for every scene.
 //
-// Knob 8 sets the yaw angle and knob 9 the pitch angle directly (centred =
+// Knob 0 sets the yaw angle and knob 1 the pitch angle directly (centred =
 // each scene's base view, extremes = +-YAW_RANGE / +-PITCH_RANGE), eased so
-// the knobs' steps never show; knob 10 sets the zoom factor, eased. The context owns one
+// the knobs' steps never show; knob 2 sets the zoom factor, eased. The context owns one
 // instance and updates it once per frame before any scene, and it keeps
 // running while scenes are hidden, so a scene shown later picks up the same
 // rotation. Scenes read it rather than binding these knobs themselves:

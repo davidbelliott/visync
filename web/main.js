@@ -137,10 +137,18 @@ const HUD_BLINK_ON_FRACTION = 0.5;
 // Knobs the footer always shows as in use, as a bitmask over knob indices:
 // the scene select, which main.js binds whatever is showing.
 const SCENE_SELECT_KNOBS = (1 << CH_SCENE_FG) | (1 << CH_SCENE_BG);
-// The footer's per-knob level bars, empty to full (U+2581..U+2588). The
-// lowest is still a visible sliver, so a knob at 0 keeps its place in the row.
-const HUD_KNOB_BARS = ['\u2581', '\u2582', '\u2583', '\u2584',
-    '\u2585', '\u2586', '\u2587', '\u2588'];
+// The footer's per-knob level bars fill left to right in whole character
+// cells of this light shade, in the footer's grey whatever the knob's state
+// (only the knob number takes its colour), then blank cells for the rest.
+const HUD_BAR_CELL = '\u2591';
+// Footer cells before the first knob: the muted '# ' marker, as in the header.
+const HUD_FOOTER_PREFIX_CELLS = 2;
+// Cells in each knob's entry besides its bar: the two-digit knob number
+// before it and a separating space after.
+const HUD_KNOB_LABEL_CELLS = 3;
+// Glyphs per probe when measuring the footer's character cell (see
+// layout_knob_hud): enough that the sub-pixel advance averages out.
+const HUD_MEASURE_CELLS = 64;
 
 // Longest frame delta (seconds) passed to scene animation. rAF stops while
 // the tab/window is hidden, so an unclamped delta can span minutes and blow
@@ -456,7 +464,7 @@ class GraphicsContext {
         this.human_controller = new WebsocketController(this, "ws://localhost:8766");
         this.bot_controller = new WebsocketController(this, "ws://localhost:8767");
         this.knob_mixer = new KnobMixer(this.knobs, this.human_controller, this.bot_controller);
-        // The shared rotation and zoom every scene reads (knobs 8, 9, 10).
+        // The shared rotation and zoom every scene reads (knobs 0, 1, 2).
         this.view = new ViewTransform(this.knobs);
         this.stepped_view = new SteppedView();
 
@@ -505,7 +513,7 @@ class GraphicsContext {
             //[22, new ShaderScene(this, "glsl/chunks/texture1.frag")],
         ]);
 
-        // Scene selection is driven by knobs 14 (foreground) and 15
+        // Scene selection is driven by knobs 6 (foreground) and 7
         // (background). Each knob's normalized [0, 1] value maps across the
         // available scenes, applied whenever the knob changes (see bind_to).
         {
@@ -533,8 +541,13 @@ class GraphicsContext {
         // update_knob_hud); -1 so the first frame draws it.
         this.hud_used_knobs = -1;
         this.hud_auto_knobs = -1;
-        // Bar level per knob as last drawn (index into HUD_KNOB_BARS).
-        this.hud_knob_levels = new Int8Array(NUM_KNOBS).fill(-1);
+        // Bar level per knob as last drawn, in filled cells (0 to
+        // hud_bar_cells); -1 forces a redraw.
+        this.hud_knob_levels = new Int16Array(NUM_KNOBS).fill(-1);
+        // Each knob's bar width in cells, and its entry's number and bar
+        // spans, set by layout_knob_hud on every resize.
+        this.hud_bar_cells = 0;
+        this.hud_knob_entries = [];
 
         // Fading scenes render alone into fade_buffer (see render_faded),
         // which this quad then blends over the screen at their opacity. Its
@@ -766,12 +779,53 @@ class GraphicsContext {
         this.update_knob_hud();
     }
 
-    // The footer's knob list, `<nn><bar>` per knob numbered 01-16 as on the
-    // controllers, the bar filled to the knob's value. Grey unless a shown
-    // scene (or the scene select, always) responds to that knob; then the
-    // primary colour while the human holds it, the secondary while it follows
-    // the bot (see KnobMixer). Checked every frame, rewritten only when a
-    // flag or a bar's level changes.
+    // Lay the footer's knob list out across the window: the cells after the
+    // '# ' marker split evenly between the knobs, a whole number each, with
+    // any cells left over at the right. Each entry is `<nn><bar> `, its bar
+    // HUD_KNOB_LABEL_CELLS short of the entry. Run on every resize; the
+    // bars themselves are drawn by update_knob_hud.
+    layout_knob_hud() {
+        const footer = document.getElementById('footer');
+        const knobs_el = document.getElementById('knobs');
+        // One cell's advance, the widest of the glyphs the footer uses, in
+        // case any falls back to another font.
+        let cell_w = 0;
+        const probe = document.createElement('span');
+        knobs_el.replaceChildren(probe);
+        for (const glyph of ['0', HUD_BAR_CELL]) {
+            probe.textContent = glyph.repeat(HUD_MEASURE_CELLS);
+            cell_w = Math.max(cell_w, probe.getBoundingClientRect().width / HUD_MEASURE_CELLS);
+        }
+        const style = getComputedStyle(footer);
+        const inner_w = footer.clientWidth
+            - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const cells = cell_w > 0 ? Math.floor(inner_w / cell_w) : 0;
+        const entry_cells = Math.floor((cells - HUD_FOOTER_PREFIX_CELLS) / NUM_KNOBS);
+        this.hud_bar_cells = Math.max(1, entry_cells - HUD_KNOB_LABEL_CELLS);
+
+        this.hud_knob_entries = [];
+        const children = [];
+        for (let i = 0; i < NUM_KNOBS; i++) {
+            const label = document.createElement('span');
+            label.textContent = String(i + 1).padStart(2, '0');
+            const bar = document.createElement('span');
+            children.push(label, bar);
+            this.hud_knob_entries.push({ label, bar });
+        }
+        knobs_el.replaceChildren(...children);
+        // Redraw every bar and flag on the next frame.
+        this.hud_knob_levels.fill(-1);
+        this.hud_used_knobs = -1;
+        this.hud_auto_knobs = -1;
+    }
+
+    // The footer's knob list (see layout_knob_hud), numbered 01-08 as on the
+    // controllers, each grey bar filled left to right to the knob's value.
+    // The number is grey unless a shown scene (or the scene select, always)
+    // responds to that knob; then the primary colour while the human holds
+    // it, the secondary while it follows the bot (see KnobMixer). Checked
+    // every frame; an entry is rewritten only when its flags or its bar's
+    // level change.
     update_knob_hud() {
         let used = SCENE_SELECT_KNOBS;
         this.for_each_shown_scene((scene) => {
@@ -780,35 +834,29 @@ class GraphicsContext {
             }
         });
         let auto = 0;
-        let levels_changed = false;
         for (let i = 0; i < NUM_KNOBS; i++) {
             if (this.knob_mixer.is_auto(i)) {
                 auto |= 1 << i;
             }
-            const level = Math.min(HUD_KNOB_BARS.length - 1,
-                Math.floor(this.knobs.get(i).cur_val * HUD_KNOB_BARS.length));
-            if (level !== this.hud_knob_levels[i]) {
-                this.hud_knob_levels[i] = level;
-                levels_changed = true;
-            }
         }
-        if (used === this.hud_used_knobs && auto === this.hud_auto_knobs && !levels_changed) {
-            return;
+        const flags_changed = used !== this.hud_used_knobs || auto !== this.hud_auto_knobs;
+        const cells = this.hud_bar_cells;
+        for (let i = 0; i < NUM_KNOBS; i++) {
+            const { label, bar } = this.hud_knob_entries[i];
+            if (flags_changed) {
+                const bit = 1 << i;
+                label.className = !(used & bit) ? '' : auto & bit ? 'secondary' : 'emph';
+            }
+            const level = Math.round(clamp(this.knobs.get(i).cur_val, 0, 1) * cells);
+            if (level === this.hud_knob_levels[i]) {
+                continue;
+            }
+            this.hud_knob_levels[i] = level;
+            // Blank to the bar's end, plus the separating space.
+            bar.textContent = HUD_BAR_CELL.repeat(level) + ' '.repeat(cells - level + 1);
         }
         this.hud_used_knobs = used;
         this.hud_auto_knobs = auto;
-        const entries = [];
-        for (let i = 0; i < NUM_KNOBS; i++) {
-            const num_str = String(i + 1).padStart(2, '0');
-            const label = num_str + HUD_KNOB_BARS[this.hud_knob_levels[i]];
-            if (!(used & (1 << i))) {
-                entries.push(label);
-                continue;
-            }
-            const owner_class = auto & (1 << i) ? 'secondary' : 'emph';
-            entries.push(`<span class="${owner_class}">${label}</span>`);
-        }
-        document.getElementById('knobs').innerHTML = entries.join(' ');
     }
 
     // Every HUD_STATS_INTERVAL_S, write the frame rate over that window and
@@ -931,6 +979,7 @@ class GraphicsContext {
         this.scenes.forEach((scene) => {
             scene.handle_resize(width, height);
         });
+        this.layout_knob_hud();
     }
 
     // Put scene_idx in the given slot, leaving every other slot untouched,
@@ -1097,8 +1146,8 @@ class GraphicsContext {
         return clamp((now - this.last_quarter_t) / this.beat_period_s, 0, 1);
     }
 
-    // Scene-change messages (MIDI/network MsgGotoScene, and the APC knobs 14
-    // / 15 bound above) always target the fixed foreground (slot 0, drawn in
+    // Scene-change messages (MIDI/network MsgGotoScene, and the APC knobs 6
+    // / 7 bound above) always target the fixed foreground (slot 0, drawn in
     // front) / background (slot 1, behind it) slots, regardless of which
     // slot the keyboard currently has active (see keydown).
     change_scene(scene_idx, bg = false, crossfade = false) {

@@ -34,20 +34,21 @@ from message import MsgControlChange
 # unchanged (it just won't get any sync/beat traffic from this script).
 WS_PORT = 8766
 
-# One slider per knob, numbered like apc40_control.py: 0-7 are the track
-# faders, 8-15 the top device knobs.
-KNOB_COUNT = 16
+# One slider per knob, numbered like apc40_control.py: the eight top device
+# knobs.
+KNOB_COUNT = 8
 
 # Channels the scenes actually bind (mirrors web/src/controller_map.js), shown
 # next to the knob number so the interesting sliders are easy to find.
 KNOB_NAMES = {
-    3: "expand x / tesseract x / tube length / gantry vector length",
-    4: "expand y / tesseract y / tube speed / gantry vector angle",
-    5: "tesseract scale z",
-    6: "tesseract scale w",
-    8: "rot y (yaw)",
-    9: "rot x (pitch)",
-    10: "zoom",
+    0: "rot y (yaw)",
+    1: "rot x (pitch)",
+    2: "zoom",
+    3: "expand x / tube length / gantry vector length / shader a",
+    4: "expand y / tube speed / gantry vector angle / shader b",
+    5: "expand z / tesseract scale w",
+    6: "scene select fg",
+    7: "scene select bg",
 }
 
 # GUI refresh rate, in Hz. Values are only broadcast when a slider moves, so

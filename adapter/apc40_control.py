@@ -21,17 +21,17 @@ DEFAULT_PORT = "APC40"
 MIDI_CC_MAX = 127.0
 
 # The APC40 mkII's eight track faders all send control-change controller #7,
-# each on its own MIDI channel (0..7). We forward those to the matching knob
-# index, so fader on channel N drives knob N (0..7).
+# each on its own MIDI channel (0..7). Fader N drives knob N too, doubling the
+# top knob above it, so either can be used (the last one moved wins).
 FADER_CC = 7
 FADER_CHANNELS = range(0, 8)
 
 # The eight "device control" knobs across the top send control-change
-# controllers #16..23 (on channel 0). We map those to knobs 8..15, so the top
-# knobs continue the numbering above the eight faders.
+# controllers #48..55 (on channel 0). They are the app's eight knobs, 0..7
+# (assignments in web/src/controller_map.js).
 KNOB_CC_BASE = 48
 KNOB_COUNT = 8
-KNOB_WHEEL_BASE = 8
+KNOB_WHEEL_BASE = 0
 
 # How often the broadcast loop eases the smoothed values toward the MIDI
 # targets, in Hz (mirrors kinect_control.py's update rate).
@@ -98,7 +98,7 @@ class Apc40FaderHandler:
             # Fader's MIDI channel selects which knob it drives (0..7).
             wheel_idx = channel
         elif KNOB_CC_BASE <= control_idx < KNOB_CC_BASE + KNOB_COUNT:
-            # Top device knobs map to knobs 8..15.
+            # Top device knobs map to knobs 0..7.
             wheel_idx = KNOB_WHEEL_BASE + (control_idx - KNOB_CC_BASE)
 
         if wheel_idx is None:
@@ -149,8 +149,7 @@ async def main():
         midiin.set_callback(Apc40FaderHandler(loop))
         async with websockets.serve(handler, "0.0.0.0", WS_PORT):
             print(f'Serving on ws://0.0.0.0:{WS_PORT} '
-                  f'(APC40 "{port_name}" faders -> knobs 0-7, '
-                  f'top knobs -> knobs 8-15)')
+                  f'(APC40 "{port_name}" top knobs and faders -> knobs 0-7)')
             await broadcast_loop()  # runs forever
     finally:
         midiin.close_port()

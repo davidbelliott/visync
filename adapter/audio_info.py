@@ -6,10 +6,11 @@ importable on machines without an audio stack.
 
 An AudioAnalyzer is fed raw input blocks from the sounddevice callback thread
 and, on demand from the asyncio broadcast loop, returns the interval's
-average/peak amplitude plus the raw FFT magnitude spectrum (one value per rfft
-bin, no re-binning). The callback does only cheap work (abs-accumulate + a
-ring-buffer copy); the FFT runs in take_snapshot() on the caller's thread, so
-the realtime audio thread never stalls on it.
+average/peak amplitude, the peak of the input low-passed at each LOWPASS_HZ
+cutoff, plus the raw FFT magnitude spectrum (one value per rfft bin, no
+re-binning). The callback does only cheap work (abs-accumulate, the low-pass
+filters over the block, a ring-buffer copy); the FFT runs in take_snapshot() on
+the caller's thread, so the realtime audio thread never stalls on it.
 
 BeatDetector (adapter.py's -i/--infer-beat) reuses that same spectrum: it
 integrates power over the BEAT_BANDS frequency ranges and fires a beat on the
@@ -23,6 +24,7 @@ import threading
 import time
 
 import numpy as np
+from scipy.signal import butter, sosfilt
 import sounddevice as sd
 
 # FFT window length, in samples. The spectrum is computed over the most recent
@@ -63,6 +65,19 @@ DB_DECIMALS = 1
 # conversion, so it isn't biased by log-domain averaging) and settles the
 # low-level bins onto the true noise floor. Applied per frame via exp(-dt/tau).
 SPECTRUM_SMOOTH_TAU_S = 0.15
+
+# Cutoffs (Hz) of the low-pass filters whose output peaks MsgAudioInfo carries
+# alongside the full-band peak, for scenes that respond to the level of only
+# the low end (the helix, with a knob sweeping between them; the full-band peak
+# is the top of that ladder). Octaves from 50 Hz, where only the kick's
+# fundamental and sub-bass get through, up to 6.4 kHz, one octave short of
+# full band; the frontend interpolates between neighbours in dB, so octave
+# steps sweep smoothly.
+LOWPASS_HZ = [50, 100, 200, 400, 800, 1600, 3200, 6400]
+# Butterworth order of those filters: 4 rolls off at 24 dB/octave, steep enough
+# that a 50 Hz cutoff passes the kick and keeps the bass line's upper
+# harmonics and the snare out; higher orders ring longer on every hit.
+LOWPASS_ORDER = 4
 
 
 @dataclass
@@ -126,7 +141,8 @@ def resolve_audio_device(pattern):
 
 
 class AudioAnalyzer:
-    """Accumulates input blocks and turns them into (avg, peak, spectrum).
+    """Accumulates input blocks and turns them into (avg, peak, lowpass
+    peaks, spectrum).
 
     Thread model: callback() runs on the sounddevice/PortAudio thread and only
     touches state under `_lock`; take_snapshot() runs on the broadcast thread,
@@ -152,6 +168,15 @@ class AudioAnalyzer:
         self._count = 0
         self._peak = 0.0
 
+        # One low-pass filter per LOWPASS_HZ cutoff (second-order sections),
+        # its state carried from block to block so the output runs on
+        # seamlessly, and the interval's peak |output| per filter. The filter
+        # state is only touched by the audio thread; the peaks are shared.
+        self._lowpass_sos = [butter(LOWPASS_ORDER, hz, fs=samplerate, output='sos')
+                             for hz in LOWPASS_HZ]
+        self._lowpass_zi = [np.zeros((sos.shape[0], 2)) for sos in self._lowpass_sos]
+        self._lowpass_peak = np.zeros(len(LOWPASS_HZ))
+
         self._window = np.hanning(FFT_SIZE).astype(np.float32)
 
         # Running per-bin average of the spectrum, in linear amplitude (see
@@ -166,11 +191,17 @@ class AudioAnalyzer:
         mono = indata[:, 0] if indata.ndim > 1 else indata.ravel()
         a = np.abs(mono)
         n = mono.size
+        lowpass_peak = np.zeros(len(LOWPASS_HZ))
+        if n:
+            for i, sos in enumerate(self._lowpass_sos):
+                out, self._lowpass_zi[i] = sosfilt(sos, mono, zi=self._lowpass_zi[i])
+                lowpass_peak[i] = np.abs(out).max()
         with self._lock:
             self._sum_abs += float(a.sum())
             self._count += n
             if n:
                 self._peak = max(self._peak, float(a.max()))
+                np.maximum(self._lowpass_peak, lowpass_peak, out=self._lowpass_peak)
             self._ring_write(mono)
 
     def _ring_write(self, mono):
@@ -191,8 +222,10 @@ class AudioAnalyzer:
         self._write = end % FFT_SIZE
 
     def take_snapshot(self, now=None):
-        """Return (avg, peak, spectrum, smoothed) for the interval since the
-        previous call and reset the interval accumulators. All four are in
+        """Return (avg, peak, lowpass, spectrum, smoothed) for the interval
+        since the previous call and reset the interval accumulators. lowpass
+        is the peak of the input low-passed at each LOWPASS_HZ cutoff, an array
+        in the same order. All five are in
         linear amplitude -- that's the internal currency, so the beat detector
         sees true power; callers convert to dBFS with amp_to_db() when building
         the message. spectrum/smoothed are float arrays of one magnitude per
@@ -204,6 +237,8 @@ class AudioAnalyzer:
             self._sum_abs = 0.0
             self._count = 0
             self._peak = 0.0
+            lowpass = self._lowpass_peak.copy()
+            self._lowpass_peak[:] = 0.0
             # Copy the ring buffer out in time order (oldest -> newest) so the
             # window function lines up with the samples.
             ordered = np.concatenate((self._buf[self._write:], self._buf[:self._write]))
@@ -223,7 +258,7 @@ class AudioAnalyzer:
             alpha = math.exp(-dt / SPECTRUM_SMOOTH_TAU_S) if dt > 0 else 0.0
             self._smooth *= alpha
             self._smooth += (1 - alpha) * spectrum
-        return avg, peak, spectrum, self._smooth
+        return avg, peak, lowpass, spectrum, self._smooth
 
     def _spectrum(self, samples):
         """Amplitude-normalized magnitude of the windowed rfft, one value per bin

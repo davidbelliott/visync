@@ -751,7 +751,7 @@ export class GantryScene extends Scene {
     // over a block lands an extra hit there (see FALLBACK_SNAP_CELLS).
     handle_beat(t, channel) {
         this.spark_pool.handle_beat(t, channel);
-        if (channel != 1 && channel != 5) {
+        if (channel != 1) {
             return;
         }
         const delay = this.get_beat_delay();

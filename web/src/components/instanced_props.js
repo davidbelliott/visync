@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { InstancedGeometryCollection } from '../instanced_geom.js';
-import { ResourceLoader } from '../util.js';
+import { load_dither, dither_shader } from '../dither.js';
 
 // A batch of one prop shape (a ramp, an archway, a cone...) drawn in two
 // calls however many there are: a lit fill shaded through the house dither,
@@ -34,8 +34,8 @@ export class InstancedProps extends THREE.Group {
         this.tmp_quat = new THREE.Quaternion();
         this.tmp_scale = new THREE.Vector3();
 
-        new ResourceLoader(['glsl/chunks/dither_pars.frag', 'glsl/chunks/dither.frag']).load().then(
-            ([dither_pars, dither]) => {
+        load_dither().then(
+            (dither) => {
                 const fill_geom = geometry.clone();
                 this.alphas = new THREE.InstancedBufferAttribute(new Float32Array(max), 1);
                 this.alphas.setUsage(THREE.DynamicDrawUsage);
@@ -48,6 +48,7 @@ export class InstancedProps extends THREE.Group {
                     polygonOffsetUnits: 1,
                 });
                 mat.onBeforeCompile = (shader) => {
+                    dither_shader(shader, dither, 'varying float v_alpha;');
                     shader.vertexShader = shader.vertexShader.replace(
                         '#include <common>',
                         'attribute float instance_alpha;\nvarying float v_alpha;\n#include <common>'
@@ -56,15 +57,9 @@ export class InstancedProps extends THREE.Group {
                         '#include <begin_vertex>\nv_alpha = instance_alpha;'
                     );
                     shader.fragmentShader = shader.fragmentShader.replace(
-                        '#include <dithering_pars_fragment>',
-                        dither_pars + '\nvarying float v_alpha;'
-                    ).replace(
-                        '#include <dithering_fragment>',
-                        dither
-                    ).replace(
                         '#include <clipping_planes_fragment>',
                         '#include <clipping_planes_fragment>\n' +
-                        'if (dither4x4(gl_FragCoord.xy, v_alpha) < 0.5) discard;'
+                        'if (dither_cull(v_alpha)) discard;'
                     );
                 };
                 this.fill = new THREE.InstancedMesh(fill_geom, mat, max);

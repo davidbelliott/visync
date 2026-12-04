@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { ResourceLoader } from '../util.js';
+import { load_dither, dither_shader } from '../dither.js';
 import { InstancedProps } from './instanced_props.js';
 import { SilhouetteOutline } from './silhouette_outline.js';
 
@@ -80,6 +81,9 @@ const CONE_SPACING = 1.2;
 const CONE_SCOOP_SEGMENTS = 8;
 const PATTERN_GROUND = 0.2;
 const MAX_PATTERN_LINES = 32768;
+// Rooms whose pattern lines are kept (see carpet_lines), oldest forgotten
+// first: a window shows ~4 rooms, so this covers a long walk back and forth.
+const MAX_CACHED_CARPETS = 256;
 // The floor's opacity follows simplex noise: FLOOR_MIN where it is below
 // FLOOR_NOISE_LO, FLOOR_MAX above FLOOR_NOISE_HI (noise in about [-1, 1]), in
 // patches FLOOR_NOISE_SIZE world units across. FLOOR_SIZE: its extent.
@@ -150,6 +154,34 @@ const SMILEY_EYE_SEGMENTS = 16;
 const SMILEY_LINES = PAINTING_SEGMENTS + 2 * SMILEY_EYE_SEGMENTS +
     PAINTING_SEGMENTS + SMILEY_EYE_SEGMENTS;
 const MAX_PAINTINGS = 48;
+
+// A cell's entry in MazeLevel's wall grid (one byte): bit flags for its
+// east and north walls and archways, and two bits each for the window kind
+// (0 none, 1 rect, 2 round) in those walls.
+const EAST_WALL = 1;
+const NORTH_WALL = 2;
+const EAST_ARCH = 4;
+const NORTH_ARCH = 8;
+const EAST_WINDOW_SHIFT = 4;
+const NORTH_WINDOW_SHIFT = 6;
+
+// A bonsai's scale for its draw's size (0..1), see BONSAI_SCALE.
+function bonsai_scale(size) {
+    return BONSAI_SCALE[0] + (BONSAI_SCALE[1] - BONSAI_SCALE[0]) * size;
+}
+
+// Mark the first `count` vertices of geometry's attributes `names` for
+// upload: only what a build wrote, not the whole worst-case buffer.
+function upload(geom, names, count) {
+    if (count <= 0) {
+        return;
+    }
+    for (const name of names) {
+        const attr = geom.getAttribute(name);
+        attr.addUpdateRange(0, count * attr.itemSize);
+        attr.needsUpdate = true;
+    }
+}
 
 // GLSL: the level's opacity and a point's footprint position (v_xz, for the
 // noise patterns and the floor's holes), shared by every material here.
@@ -500,14 +532,24 @@ export class MazeLevel extends THREE.Group {
         this.edges_at = new Float32Array(m + 1);
         this.solid = new Uint8Array(m * m);
         this.window_kind = new Uint8Array(m * m);      // per wall span: 0, 1 rect, 2 round, 3 arch
-        // Walls and archways on each cell's east and north sides, for the
-        // cells around the grid (one more each way, for the outermost posts).
+        // The wall grid: each cell's walls, archways and windows (see
+        // EAST_WALL), for the cells around the grid (one more each way, for
+        // the outermost posts), as of the last build (level wall_level,
+        // centred on wall_ci, wall_cj; null: none yet). A step of a cell or
+        // two shifts it into the spare and looks up only the new cells.
         this.wall_side = this.hi - this.lo + 3;
         const w2 = this.wall_side * this.wall_side;
-        this.east_wall = new Uint8Array(w2);
-        this.north_wall = new Uint8Array(w2);
-        this.east_arch = new Uint8Array(w2);
-        this.north_arch = new Uint8Array(w2);
+        this.wall_bits = new Uint8Array(w2);
+        this.wall_bits_spare = new Uint8Array(w2);
+        this.wall_level = null;
+        this.wall_ci = 0;
+        this.wall_cj = 0;
+        // Per room ("level,i,j"): its carpet's pattern lines (see
+        // carpet_lines), which never change.
+        this.carpet_cache = new Map();
+        // Scratch points for emit()'s hot paths, so it allocates none per
+        // face or line.
+        this.scratch = Array.from({ length: 4 }, () => [0, 0, 0]);
 
         this.uniforms = {
             opacity_all: { value: 1 },
@@ -672,8 +714,9 @@ export class MazeLevel extends THREE.Group {
         // Added once the shader chunks load.
         this.wall_mat = null;
         this.floor_mat = null;
-        new ResourceLoader(['glsl/chunks/dither_pars.frag', 'glsl/chunks/dither.frag',
-            'glsl/chunks/simplex2d.glsl']).load().then(([dither_pars, dither, simplex2d]) => {
+        Promise.all([load_dither(),
+            new ResourceLoader(['glsl/chunks/simplex2d.glsl']).load(),
+        ]).then(([dither, [simplex2d]]) => {
             // A lit, dithered fill. extra_frag runs first in the fragment
             // shader (with the opacity and noise available); polygon_offset
             // pushes it back so edges on it draw.
@@ -686,6 +729,9 @@ export class MazeLevel extends THREE.Group {
                 });
                 mat.onBeforeCompile = (shader) => {
                     Object.assign(shader.uniforms, this.uniforms);
+                    dither_shader(shader, dither, simplex2d + '\n' + LEVEL_PARS +
+                        '\nuniform vec2 maze_origin;\nuniform vec4 holes[' + MAX_HOLES + '];' +
+                        '\nuniform int hole_count;');
                     shader.vertexShader = shader.vertexShader.replace(
                         '#include <common>',
                         'varying vec2 v_xz;\n#include <common>'
@@ -695,14 +741,6 @@ export class MazeLevel extends THREE.Group {
                         '#include <begin_vertex>\nv_xz = position.xz;'
                     );
                     shader.fragmentShader = shader.fragmentShader.replace(
-                        '#include <dithering_pars_fragment>',
-                        dither_pars + '\n' + simplex2d + '\n' + LEVEL_PARS +
-                        '\nuniform vec2 maze_origin;\nuniform vec4 holes[' + MAX_HOLES + '];' +
-                        '\nuniform int hole_count;'
-                    ).replace(
-                        '#include <dithering_fragment>',
-                        dither
-                    ).replace(
                         '#include <clipping_planes_fragment>',
                         '#include <clipping_planes_fragment>\n' + extra_frag
                     );
@@ -713,7 +751,7 @@ export class MazeLevel extends THREE.Group {
                 mat.customProgramCacheKey = () => extra_frag;
                 return mat;
             };
-            const fade = 'if (opacity_all < 1.0 && dither4x4(gl_FragCoord.xy, opacity_all) < 0.5) discard;';
+            const fade = 'if (dither_cull(opacity_all)) discard;';
             this.wall_mat = fill_material({ color: this.color }, 1, fade);
             this.walls = new THREE.Mesh(this.fill_geom, this.wall_mat);
             this.walls.frustumCulled = false;
@@ -817,7 +855,7 @@ export class MazeLevel extends THREE.Group {
                 ', smoothstep(' + FLOOR_NOISE_LO.toFixed(2) + ', ' + FLOOR_NOISE_HI.toFixed(2) +
                 ', snoise((v_xz + maze_origin) / ' + FLOOR_NOISE_SIZE.toFixed(1) + ')))' +
                 ' * opacity_all;\n' +
-                'if (dither4x4(gl_FragCoord.xy, floor_alpha) < 0.5) discard;');
+                'if (dither_cull(floor_alpha)) discard;');
             const floor_geom = new THREE.PlaneGeometry(FLOOR_SIZE, FLOOR_SIZE).rotateX(-Math.PI / 2);
             const floor = new THREE.Mesh(floor_geom, this.floor_mat);
             floor.receiveShadow = true;
@@ -975,21 +1013,29 @@ export class MazeLevel extends THREE.Group {
         const maze = levels.maze(level);
         this.uniforms.maze_origin.value.set(ci * cell, cj * cell);
 
-        // Walls and archways of the cells lo - 1 .. hi + 1 each way (an
-        // archway's doorway counts as a wall span, cut by its arch).
-        for (let a = 0; a < w; a++) {
-            for (let b = 0; b < w; b++) {
-                const i = ci + lo - 1 + a, j = cj + lo - 1 + b, k = a + b * w;
-                this.east_wall[k] = maze.east_open(i, j) ? 0 : 1;
-                this.north_wall[k] = maze.north_open(i, j) ? 0 : 1;
-                this.east_arch[k] = levels.arch(level, i, j, 0) ? 1 : 0;
-                this.north_arch[k] = levels.arch(level, i, j, 1) ? 1 : 0;
+        // The wall grid for the cells lo - 1 .. hi + 1 each way (an
+        // archway's doorway counts as a wall span, cut by its arch): what
+        // the last build of this level already looked up, shifted by the
+        // step since, and the rest looked up.
+        const di = ci - this.wall_ci, dj = cj - this.wall_cj;
+        const reuse = this.wall_level === level;
+        const prev = this.wall_bits, bits = this.wall_bits_spare;
+        for (let b = 0; b < w; b++) {
+            for (let a = 0; a < w; a++) {
+                const pa = a + di, pb = b + dj;
+                bits[a + b * w] = reuse && pa >= 0 && pa < w && pb >= 0 && pb < w ? prev[pa + pb * w] :
+                    this.wall_cell(maze, ci + lo - 1 + a, cj + lo - 1 + b);
             }
         }
-        // Relative cell (i, j)'s walls / archways, 0 outside the grid.
-        const at = (arr, i, j) => {
+        this.wall_bits = bits;
+        this.wall_bits_spare = prev;
+        this.wall_level = level;
+        this.wall_ci = ci;
+        this.wall_cj = cj;
+        // Relative cell (i, j)'s wall grid entry, 0 outside the grid.
+        const at = (i, j) => {
             const a = i - lo + 1, b = j - lo + 1;
-            return a >= 0 && a < w && b >= 0 && b < w ? arr[a + b * w] : 0;
+            return a >= 0 && a < w && b >= 0 && b < w ? bits[a + b * w] : 0;
         };
 
         // Span s: even = the corner after cell lo - 1 + s / 2, odd = cell
@@ -1009,23 +1055,26 @@ export class MazeLevel extends THREE.Group {
                 if (sx % 2 == 0 && sz % 2 == 0) {
                     // A post, wherever any wall meets its corner (an
                     // archway always has walls running on from both sides).
-                    solid = at(this.east_wall, corner_x, corner_z) | at(this.east_wall, corner_x, corner_z + 1) |
-                        at(this.north_wall, corner_x, corner_z) | at(this.north_wall, corner_x + 1, corner_z);
+                    solid = (at(corner_x, corner_z) & (EAST_WALL | NORTH_WALL)) ||
+                        (at(corner_x, corner_z + 1) & EAST_WALL) ||
+                        (at(corner_x + 1, corner_z) & NORTH_WALL) ? 1 : 0;
                 } else if (sx % 2 == 0) {
-                    if (at(this.east_arch, corner_x, cell_z)) {
+                    const c = at(corner_x, cell_z);
+                    if (c & EAST_ARCH) {
                         solid = 1;
                         kind = 3;
                     } else {
-                        solid = at(this.east_wall, corner_x, cell_z);
-                        kind = solid ? levels.window(level, ci + corner_x, cj + cell_z, 0) : 0;
+                        solid = c & EAST_WALL ? 1 : 0;
+                        kind = solid ? (c >> EAST_WINDOW_SHIFT) & 3 : 0;
                     }
                 } else if (sz % 2 == 0) {
-                    if (at(this.north_arch, cell_x, corner_z)) {
+                    const c = at(cell_x, corner_z);
+                    if (c & NORTH_ARCH) {
                         solid = 1;
                         kind = 3;
                     } else {
-                        solid = at(this.north_wall, cell_x, corner_z);
-                        kind = solid ? levels.window(level, ci + cell_x, cj + corner_z, 1) : 0;
+                        solid = c & NORTH_WALL ? 1 : 0;
+                        kind = solid ? (c >> NORTH_WINDOW_SHIFT) & 3 : 0;
                     }
                 }
                 if (kind && ++windows > MAX_WINDOWS) {
@@ -1083,12 +1132,73 @@ export class MazeLevel extends THREE.Group {
                 break;
             }
             this.plants.push([(plant.i - ci) * cell, (plant.j - cj) * cell, plant.kind,
-                plant.turn * Math.PI / 2,
-                BONSAI_SCALE[0] + (BONSAI_SCALE[1] - BONSAI_SCALE[0]) * plant.size]);
+                plant.turn * Math.PI / 2, bonsai_scale(plant.size)]);
         }
         this.ci = ci;
         this.cj = cj;
         this.emit();
+    }
+
+    // Absolute cell (i, j)'s wall grid entry (see EAST_WALL) on the current
+    // level (maze: its InfiniteMaze).
+    wall_cell(maze, i, j) {
+        const { levels, level } = this;
+        let bits = 0;
+        if (!maze.east_open(i, j)) {
+            bits |= EAST_WALL | levels.window(level, i, j, 0) << EAST_WINDOW_SHIFT;
+        }
+        if (!maze.north_open(i, j)) {
+            bits |= NORTH_WALL | levels.window(level, i, j, 1) << NORTH_WINDOW_SHIFT;
+        }
+        if (levels.arch(level, i, j, 0)) {
+            bits |= EAST_ARCH;
+        }
+        if (levels.arch(level, i, j, 1)) {
+            bits |= NORTH_ARCH;
+        }
+        return bits;
+    }
+
+    // The carpet in room ({ i, j, w, h }) of the current level, in absolute
+    // world units: [x0, z0, x1, z1], inset from its walls.
+    carpet_rect(room) {
+        const { cell, thickness: t } = this;
+        return [(room.i - 0.5) * cell + t / 2 + CARPET_INSET, (room.j - 0.5) * cell + t / 2 + CARPET_INSET,
+            (room.i + room.w - 0.5) * cell - t / 2 - CARPET_INSET,
+            (room.j + room.h - 0.5) * cell - t / 2 - CARPET_INSET];
+    }
+
+    // Room's carpet pattern (see CARPET_PATTERNS) and its lines, as
+    // { pattern, segs }: segs holds (ax, az, bx, bz) per line, world units
+    // from the carpet's (x0, z0) corner, leaving out those round the room's
+    // bonsai's pot (see POT_CLEAR). Fixed per room, so made once and kept.
+    carpet_lines(room) {
+        const key = `${this.level},${room.i},${room.j}`;
+        let entry = this.carpet_cache.get(key);
+        if (entry !== undefined) {
+            return entry;
+        }
+        const pattern = Math.floor(this.levels.maze(this.level).cell_random(room.i, room.j, 79) *
+            CARPET_PATTERNS);
+        const [x0, z0, x1, z1] = this.carpet_rect(room);
+        const plant = this.levels.plant(this.level, room);
+        const r = plant === null ? 0 : POT_HALF * bonsai_scale(plant.size) + POT_CLEAR;
+        const px = plant === null ? 0 : plant.i * this.cell - x0;
+        const pz = plant === null ? 0 : plant.j * this.cell - z0;
+        const segs = [];
+        carpet_pattern(pattern, 0, 0, x1 - x0, z1 - z0, (ax, az, bx, bz) => {
+            if (plant !== null && Math.max(ax, bx) > px - r && Math.min(ax, bx) < px + r &&
+                Math.max(az, bz) > pz - r && Math.min(az, bz) < pz + r) {
+                return;
+            }
+            segs.push(ax, az, bx, bz);
+        });
+        entry = { pattern, segs: new Float32Array(segs) };
+        if (this.carpet_cache.size >= MAX_CACHED_CARPETS) {
+            this.carpet_cache.delete(this.carpet_cache.keys().next().value);
+        }
+        this.carpet_cache.set(key, entry);
+        return entry;
     }
 
     // Pose staircase st, its first cell at relative (i, j), from height base
@@ -1213,17 +1323,27 @@ export class MazeLevel extends THREE.Group {
         const line_cols = this.line_geom.getAttribute('line_color').array;
         let f = 0;      // fill floats written
         let l = 0;      // line floats written
-        let line_color = this.color;
+        const { r: line_r, g: line_g, b: line_b } = this.color;
+        // Scratch points (see the constructor), filled in place by set3 or
+        // face's point().
+        const [q0, q1, q2, q3] = this.scratch;
+        const set3 = (p, x, y, z) => {
+            p[0] = x; p[1] = y; p[2] = z;
+            return p;
+        };
         // A triangle facing along (nx, ny, nz), whichever way it was wound.
         const tri = (p0, p1, p2, nx, ny, nz) => {
             const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
             const vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
             const facing = (uy * vz - uz * vy) * nx + (uz * vx - ux * vz) * ny + (ux * vy - uy * vx) * nz;
-            for (const p of facing >= 0 ? [p0, p1, p2] : [p0, p2, p1]) {
-                pos[f] = p[0]; pos[f + 1] = p[1]; pos[f + 2] = p[2];
-                nrm[f] = nx; nrm[f + 1] = ny; nrm[f + 2] = nz;
-                f += 3;
+            const pb = facing >= 0 ? p1 : p2, pc = facing >= 0 ? p2 : p1;
+            pos[f] = p0[0]; pos[f + 1] = p0[1]; pos[f + 2] = p0[2];
+            pos[f + 3] = pb[0]; pos[f + 4] = pb[1]; pos[f + 5] = pb[2];
+            pos[f + 6] = pc[0]; pos[f + 7] = pc[1]; pos[f + 8] = pc[2];
+            for (let k = 0; k < 9; k += 3) {
+                nrm[f + k] = nx; nrm[f + k + 1] = ny; nrm[f + k + 2] = nz;
             }
+            f += 9;
         };
         const quad = (a, b, c, d, nx, ny, nz) => {
             tri(a, b, c, nx, ny, nz);
@@ -1232,13 +1352,12 @@ export class MazeLevel extends THREE.Group {
         const line = (x0, y0, z0, x1, y1, z1) => {
             lines[l] = x0; lines[l + 1] = y0; lines[l + 2] = z0;
             lines[l + 3] = x1; lines[l + 4] = y1; lines[l + 5] = z1;
-            for (let k = 0; k < 6; k += 3) {
-                line_cols[l + k] = line_color.r;
-                line_cols[l + k + 1] = line_color.g;
-                line_cols[l + k + 2] = line_color.b;
-            }
+            line_cols[l] = line_r; line_cols[l + 1] = line_g; line_cols[l + 2] = line_b;
+            line_cols[l + 3] = line_r; line_cols[l + 4] = line_g; line_cols[l + 5] = line_b;
             l += 6;
         };
+        // A line between points a and b ([x, y, z]).
+        const line_between = (a, b) => line(a[0], a[1], a[2], b[0], b[1], b[2]);
         // A wall span's side face, plane `at` across [s0, s1] along the wall
         // (axis 0: the face lies across x, the wall runs along z; axis 1 the
         // reverse), facing `normal` (+-1), with its bottom edge: plain, or
@@ -1251,11 +1370,16 @@ export class MazeLevel extends THREE.Group {
         const pinfo = this.painting_geom.getAttribute('painting_info').array;
         let pc = 0;     // painting floats written
         const face = (axis, at, s0, s1, normal, kind, far, line_hole, paint = null) => {
-            const point = (u, v, plane = at) => axis == 0 ? [plane, v, s0 + u] : [s0 + u, v, plane];
-            const [nx, nz] = axis == 0 ? [normal, 0] : [0, normal];
+            // Wall coordinates (u, v) on plane `plane`, written into `out`
+            // (a scratch point on the hot paths; a new one by default, for
+            // callers that keep it).
+            const point = (u, v, plane = at, out = [0, 0, 0]) =>
+                axis == 0 ? set3(out, plane, v, s0 + u) : set3(out, s0 + u, v, plane);
+            const nx = axis == 0 ? normal : 0, nz = axis == 0 ? 0 : normal;
             if (kind == 0) {
-                quad(point(0, 0), point(0, h), point(s1 - s0, h), point(s1 - s0, 0), nx, 0, nz);
-                line(...point(0, 0), ...point(s1 - s0, 0));
+                quad(point(0, 0, at, q0), point(0, h, at, q1), point(s1 - s0, h, at, q2),
+                    point(s1 - s0, 0, at, q3), nx, 0, nz);
+                line_between(q0, q3);
                 if (paint !== null && pc < MAX_PAINTINGS * PAINTING_SEGMENTS * 9) {
                     // One of the kinds equally often (rectangle, smiley, the
                     // drawings), each its own noise seed.
@@ -1270,18 +1394,23 @@ export class MazeLevel extends THREE.Group {
             const shape = this.window_shapes[kind];
             for (const [a, b, c] of shape.tris) {
                 const pa = shape.points[a], pb = shape.points[b], pc = shape.points[c];
-                tri(point(pa[0], pa[1]), point(pb[0], pb[1]), point(pc[0], pc[1]), nx, 0, nz);
+                tri(point(pa[0], pa[1], at, q0), point(pb[0], pb[1], at, q1), point(pc[0], pc[1], at, q2),
+                    nx, 0, nz);
             }
             // An archway's opening reaches the floor: only its jambs have a
             // bottom edge, and where their lining meets the floor too.
-            for (const [u0, u1] of shape.jambs ?? [[0, s1 - s0]]) {
-                line(...point(u0, 0), ...point(u1, 0));
+            if (shape.jambs) {
+                for (const [u0, u1] of shape.jambs) {
+                    line_between(point(u0, 0, at, q0), point(u1, 0, at, q1));
+                }
+            } else {
+                line_between(point(0, 0, at, q0), point(s1 - s0, 0, at, q1));
             }
             const hole = shape.hole;
             const segments = shape.closed ? hole.length : hole.length - 1;
             for (let k = 0; k < segments; k++) {
                 const [u0, v0] = hole[k], [u1, v1] = hole[(k + 1) % hole.length];
-                line(...point(u0, v0), ...point(u1, v1));
+                line_between(point(u0, v0, at, q0), point(u1, v1, at, q1));
                 if (!line_hole) {
                     continue;
                 }
@@ -1290,16 +1419,16 @@ export class MazeLevel extends THREE.Group {
                 const mu = (u0 + u1) / 2 - cu, mv = (v0 + v1) / 2 - cv;
                 const len = Math.hypot(mu, mv);
                 const [lx, lz] = axis == 0 ? [0, -mu / len] : [-mu / len, 0];
-                quad(point(u0, v0), point(u0, v0, far), point(u1, v1, far), point(u1, v1),
-                    lx, -mv / len, lz);
+                quad(point(u0, v0, at, q0), point(u0, v0, far, q1), point(u1, v1, far, q2),
+                    point(u1, v1, at, q3), lx, -mv / len, lz);
                 if (kind == 1) {
                     // A rectangle's corners are edges through the wall.
-                    line(...point(u0, v0), ...point(u0, v0, far));
+                    line_between(q0, q1);
                 }
             }
             if (kind == 3 && line_hole) {
                 for (const [u, v] of [hole[0], hole[hole.length - 1]]) {
-                    line(...point(u, v), ...point(u, v, far));
+                    line_between(point(u, v, at, q0), point(u, v, far, q1));
                 }
             }
         };
@@ -1307,8 +1436,8 @@ export class MazeLevel extends THREE.Group {
         for (let sz = 0; sz < m; sz++) {
             for (let sx = 0; sx < m; sx++) {
                 if (solid(sx, sz)) {
-                    quad([e[sx], h, e[sz]], [e[sx], h, e[sz + 1]],
-                        [e[sx + 1], h, e[sz + 1]], [e[sx + 1], h, e[sz]], 0, 1, 0);
+                    quad(set3(q0, e[sx], h, e[sz]), set3(q1, e[sx], h, e[sz + 1]),
+                        set3(q2, e[sx + 1], h, e[sz + 1]), set3(q3, e[sx + 1], h, e[sz]), 0, 1, 0);
                 }
             }
         }
@@ -1364,10 +1493,12 @@ export class MazeLevel extends THREE.Group {
         this.plants.forEach(([x, z, kind, turn, scale], n) => {
             const { pos: tp, nrm: tn, part: tpart, edges: te } = this.bonsai[kind];
             const cs = Math.cos(turn), sn = Math.sin(turn);
-            const place = (src, k) => [x + (src[k] * cs + src[k + 2] * sn) * scale,
-                CARPET_Y + src[k + 1] * scale, z + (src[k + 2] * cs - src[k] * sn) * scale];
+            const place = (src, k, out) => set3(out, x + (src[k] * cs + src[k + 2] * sn) * scale,
+                CARPET_Y + src[k + 1] * scale, z + (src[k + 2] * cs - src[k] * sn) * scale);
             for (let k = 0; k < tp.length; k += 3, pv++) {
-                [plant_pos[3 * pv], plant_pos[3 * pv + 1], plant_pos[3 * pv + 2]] = place(tp, k);
+                plant_pos[3 * pv] = x + (tp[k] * cs + tp[k + 2] * sn) * scale;
+                plant_pos[3 * pv + 1] = CARPET_Y + tp[k + 1] * scale;
+                plant_pos[3 * pv + 2] = z + (tp[k + 2] * cs - tp[k] * sn) * scale;
                 plant_nrm[3 * pv] = tn[k] * cs + tn[k + 2] * sn;
                 plant_nrm[3 * pv + 1] = tn[k + 1];
                 plant_nrm[3 * pv + 2] = tn[k + 2] * cs - tn[k] * sn;
@@ -1375,13 +1506,11 @@ export class MazeLevel extends THREE.Group {
                 plant_ids[2 * pv + 1] = tpart[k / 3] > 0 ? 1 : 0;
             }
             for (let k = 0; k < te.length; k += 6) {
-                line(...place(te, k), ...place(te, k + 3));
+                line_between(place(te, k, q0), place(te, k + 3, q1));
             }
         });
         this.plant_geom.setDrawRange(0, pv);
-        for (const name of ['position', 'normal', 'plant_part']) {
-            this.plant_geom.getAttribute(name).needsUpdate = true;
-        }
+        upload(this.plant_geom, ['position', 'normal', 'plant_part'], pv);
 
         // The holes down to staircases: their two sides lined down to the
         // level below (the faces of its walls along the flight, from its open
@@ -1412,36 +1541,24 @@ export class MazeLevel extends THREE.Group {
         const ccol = this.carpet_geom.getAttribute('color').array;
         const cinfo = this.carpet_geom.getAttribute('carpet_info').array;
         const origin = this.uniforms.maze_origin.value;
-        const maze = this.levels.maze(this.level);
         const hue = this.color;
+        const y = CARPET_Y;
         let c = 0, pattern_lines = 0;
         for (const room of this.carpets) {
-            let pattern = Math.floor(maze.cell_random(room.i, room.j, 79) * CARPET_PATTERNS);
-            const x0 = (room.i - 0.5) * this.cell - origin.x + this.thickness / 2 + CARPET_INSET;
-            const z0 = (room.j - 0.5) * this.cell - origin.y + this.thickness / 2 + CARPET_INSET;
-            const x1 = (room.i + room.w - 0.5) * this.cell - origin.x - this.thickness / 2 - CARPET_INSET;
-            const z1 = (room.j + room.h - 0.5) * this.cell - origin.y - this.thickness / 2 - CARPET_INSET;
-            const y = CARPET_Y;
+            const lines_in = this.carpet_lines(room);
+            const rect = this.carpet_rect(room);
+            const x0 = rect[0] - origin.x, z0 = rect[1] - origin.y;
+            const x1 = rect[2] - origin.x, z1 = rect[3] - origin.y;
             // Its line pattern, if the budget has room for it all.
-            let n = 0;
-            carpet_pattern(pattern, x0, z0, x1, z1, () => n++);
-            if (pattern_lines + n > MAX_PATTERN_LINES) {
+            let pattern = lines_in.pattern;
+            const segs = lines_in.segs;
+            if (pattern_lines + segs.length / 4 > MAX_PATTERN_LINES) {
                 pattern = 0;
             } else {
-                pattern_lines += n;
-                line_color = hue;
-                // Not under the pots (see POT_CLEAR).
-                const under_pot = (ax, az, bx, bz) => this.plants.some(([px, pz, , , scale]) => {
-                    const r = POT_HALF * scale + POT_CLEAR;
-                    return Math.max(ax, bx) > px - r && Math.min(ax, bx) < px + r &&
-                        Math.max(az, bz) > pz - r && Math.min(az, bz) < pz + r;
-                });
-                carpet_pattern(pattern, x0, z0, x1, z1, (ax, az, bx, bz) => {
-                    if (!under_pot(ax, az, bx, bz)) {
-                        line(ax, y, az, bx, y, bz);
-                    }
-                });
-                line_color = this.color;
+                pattern_lines += segs.length / 4;
+                for (let k = 0; k < segs.length; k += 4) {
+                    line(x0 + segs[k], y, z0 + segs[k + 1], x0 + segs[k + 2], y, z0 + segs[k + 3]);
+                }
             }
             for (const [px, pz] of [[x0, z0], [x0, z1], [x1, z1], [x0, z0], [x1, z1], [x1, z0]]) {
                 cpos[c] = px; cpos[c + 1] = y; cpos[c + 2] = pz;
@@ -1450,28 +1567,20 @@ export class MazeLevel extends THREE.Group {
                 cinfo[c] = px - x0; cinfo[c + 1] = pz - z0; cinfo[c + 2] = pattern;
                 c += 3;
             }
-            line_color = hue;
             line(x0, y, z0, x0, y, z1);
             line(x0, y, z1, x1, y, z1);
             line(x1, y, z1, x1, y, z0);
             line(x1, y, z0, x0, y, z0);
-            line_color = this.color;
         }
 
+        // Upload only what was written (see upload).
         this.painting_geom.setDrawRange(0, pc / 3);
-        for (const name of ['position', 'normal', 'painting_info']) {
-            this.painting_geom.getAttribute(name).needsUpdate = true;
-        }
-
+        upload(this.painting_geom, ['position', 'normal', 'painting_info'], pc / 3);
         this.fill_geom.setDrawRange(0, f / 3);
-        this.fill_geom.getAttribute('position').needsUpdate = true;
-        this.fill_geom.getAttribute('normal').needsUpdate = true;
+        upload(this.fill_geom, ['position', 'normal'], f / 3);
         this.line_geom.setDrawRange(0, l / 3);
-        this.line_geom.getAttribute('position').needsUpdate = true;
-        this.line_geom.getAttribute('line_color').needsUpdate = true;
+        upload(this.line_geom, ['position', 'line_color'], l / 3);
         this.carpet_geom.setDrawRange(0, c / 3);
-        for (const name of ['position', 'normal', 'color', 'carpet_info']) {
-            this.carpet_geom.getAttribute(name).needsUpdate = true;
-        }
+        upload(this.carpet_geom, ['position', 'normal', 'color', 'carpet_info'], c / 3);
     }
 }

@@ -10,9 +10,9 @@ import {
     clamp,
     arr_eq,
     create_instanced_cube,
-    ShaderLoader,
-    BeatClock
+    BeatClock,
 } from '../util.js';
+import { load_dither, dithered } from '../dither.js';
 import { UPRIGHT_PITCHES, ISOMETRIC_TILT } from '../stepped_rotation.js';
 import { shuffle_bob } from '../shuffle.js';
 
@@ -280,36 +280,19 @@ export class DDRScene extends Scene {
 
         const loader = new GLTFLoader();
         const stl_load_promise = loader.loadAsync('stl/ddr-robot.glb');
-        this.shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-            'glsl/chunks/dither.frag');
-        const shader_load_promise = this.shader_loader.load();
         this.spacing = 8;
         this.num_per_side = 3;
         const this_class = this;
 
         this.robots = [];
-        Promise.all([stl_load_promise, shader_load_promise]).then((results) => {
-            const gltf_scene = results[0];
-            const dither_pars = results[1][0];
-            const dither = results[1][1];
-            this.fill_mat = new THREE.MeshLambertMaterial({
+        Promise.all([stl_load_promise, load_dither()]).then(([gltf_scene, dither]) => {
+            this.fill_mat = dithered(new THREE.MeshLambertMaterial({
                 color: BODY_COLOR,
                 polygonOffset: true,
                 polygonOffsetFactor: 1,
                 polygonOffsetUnits: 1
-            });
+            }), dither);
             this.wireframe_mat = new THREE.LineBasicMaterial( { color: "white", linewidth: 1 } );
-
-            this.fill_mat.onBeforeCompile = (shader) => {
-                shader.fragmentShader =
-                    shader.fragmentShader.replace(
-                        '#include <dithering_pars_fragment>',
-                        dither_pars
-                    ).replace(
-                        '#include <dithering_fragment>',
-                        dither
-                    );
-            };
 
 
             // Robots

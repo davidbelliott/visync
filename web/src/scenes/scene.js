@@ -181,10 +181,11 @@ export class Scene extends THREE.Scene {
     // All levels are dBFS, converted adapter-side (see adapter/audio_info.py).
     // avg/peak: mean and peak input level since the last audio message.
     // spectrum: FFT magnitude bins, linearly spaced in frequency; smoothed: the
-    // same, time-averaged. samplerate (Hz) fixes the frequency axis. Sent by
-    // adapter.py's -a/--audio mode; no-op by default, scenes override to react
-    // to live audio.
-    handle_audio_info(avg, peak, spectrum, smoothed, samplerate) {
+    // same, time-averaged. samplerate (Hz) fixes the frequency axis.
+    // peak_lowpass: the peak of the input low-passed at each of lowpass_hz's
+    // cutoffs (Hz, ascending; audio_info.LOWPASS_HZ). Sent by adapter.py's
+    // -a/--audio mode; no-op by default, scenes override to react to live audio.
+    handle_audio_info(avg, peak, spectrum, smoothed, samplerate, peak_lowpass, lowpass_hz) {
     }
 
     state_transition(old_state_idx, new_state_idx) {

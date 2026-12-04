@@ -86,6 +86,9 @@ const MSG_TYPE_PING = 12;
 // Whether beats arrive early for us to delay (see adapter/message.py's
 // MsgBeatMode); sent by the adapter as we connect.
 const MSG_TYPE_BEAT_MODE = 13;
+// Move every slot's scene one place (see adapter/message.py's MsgShiftSlots
+// and shift_slots below); the adapter's scene cycler sends it.
+const MSG_TYPE_SHIFT_SLOTS = 14;
 
 // Widths the header's fixed fields are padded to, so the '|' separators hold
 // still as values change (#header is white-space: pre). The scene list sits
@@ -134,6 +137,11 @@ const CROSSFADE_BEATS = 16;
 // connection indicator's pulse (see hud_beat_phase), and the outgoing one
 // for the rest: the incoming name lights with the solid glyph on the beat.
 const HUD_BLINK_ON_FRACTION = 0.5;
+// Seconds after startup before every scene is drawn once, unseen, to compile
+// its shaders and upload its buffers (see warm_up_next): long enough for
+// scenes' models and shader chunks to have loaded locally, so the warm-up
+// covers them too, and short enough to finish before a set gets going.
+const WARMUP_DELAY_S = 3;
 // Knobs the footer always shows as in use, as a bitmask over knob indices:
 // the scene select, which main.js binds whatever is showing.
 const SCENE_SELECT_KNOBS = (1 << CH_SCENE_FG) | (1 << CH_SCENE_BG);
@@ -235,11 +243,13 @@ function connect() {
             context.change_scene(msg.scene, msg.bg, msg.crossfade ?? false);
         } else if (type == MSG_TYPE_AUDIO_INFO) {
             context.handle_audio_info(msg.avg, msg.peak, msg.spectrum,
-                msg.spectrum_smoothed, msg.samplerate);
+                msg.spectrum_smoothed, msg.samplerate, msg.peak_lowpass, msg.lowpass_hz);
         } else if (type == MSG_TYPE_PERFORMER) {
             context.set_performer(msg.name);
         } else if (type == MSG_TYPE_BEAT_MODE) {
             context.set_beat_mode(msg.delayed);
+        } else if (type == MSG_TYPE_SHIFT_SLOTS) {
+            context.request_shift(msg.dir);
         }
     });
 
@@ -537,6 +547,9 @@ class GraphicsContext {
         this.slots = Array.from({ length: NUM_SLOTS },
             () => ({ scene: undefined, outgoing: undefined, fade: 1 }));
         this.hud_blink_on = false;  // which side of a crossfade the header shows
+        // Direction of a MsgShiftSlots waiting for the slot it vacates to
+        // finish fading out, 0 if none (see request_shift).
+        this.pending_shift = 0;
         // The footer's knob flags as last drawn (bitmasks, see
         // update_knob_hud); -1 so the first frame draws it.
         this.hud_used_knobs = -1;
@@ -548,6 +561,18 @@ class GraphicsContext {
         // spans, set by layout_knob_hud on every resize.
         this.hud_bar_cells = 0;
         this.hud_knob_entries = [];
+        // One footer character cell's width, px, set by layout_knob_hud.
+        this.hud_cell_w = 0;
+        // Dragging a footer bar sets its knob (see on_knob_bar_pointer): the
+        // knob held (-1: none) and the value the pointer last put on it.
+        this.drag_knob = -1;
+        this.drag_value = 0;
+        {
+            const knobs_el = document.getElementById('knobs');
+            for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+                knobs_el.addEventListener(type, (e) => this.on_knob_bar_pointer(e));
+            }
+        }
 
         // Fading scenes render alone into fade_buffer (see render_faded),
         // which this quad then blends over the screen at their opacity. Its
@@ -584,6 +609,11 @@ class GraphicsContext {
         this.fade_scene.add(fade_quad);
         this.fade_camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
         this.prev_clear_color = new THREE.Color();
+
+        // Scenes still to warm up (see warm_up_next), filled once
+        // WARMUP_DELAY_S has passed (warm_up_at, performance.now() ms).
+        this.warm_up_queue = null;
+        this.warm_up_at = performance.now() + WARMUP_DELAY_S * 1000;
 
         // Which slot plain number-key presses target; shift+<numkey>
         // changes this instead of changing a scene (see keydown).
@@ -761,6 +791,40 @@ class GraphicsContext {
         if (hud_changed) {
             this.update_scene_hud();
         }
+        this.apply_pending_shift();
+    }
+
+    // Shift the slots for the adapter's scene cycler (MsgShiftSlots). It
+    // sends this as the foreground starts fading out, so the shift waits
+    // here for that fade to finish rather than racing it: dropped frames or
+    // a hidden tab (see MAX_FRAME_DT) leave our fades behind the adapter's
+    // clock, and shift_slots won't push a fading scene off the end.
+    request_shift(dir) {
+        this.pending_shift = dir;
+        this.apply_pending_shift();
+    }
+
+    // Do the pending shift once the slot it vacates is empty. `force` cuts
+    // that slot's fade-out short to shift now. A scene put in that slot
+    // meanwhile cancels the shift.
+    apply_pending_shift(force = false) {
+        if (this.pending_shift == 0) {
+            return;
+        }
+        const edge = this.slots[this.pending_shift > 0 ? NUM_SLOTS - 1 : 0];
+        if (edge.scene !== undefined) {
+            this.pending_shift = 0;
+            return;
+        }
+        if (edge.outgoing !== undefined) {
+            if (!force) {
+                return;
+            }
+            edge.outgoing = undefined;
+            edge.fade = 1;
+        }
+        this.shift_slots(this.pending_shift);
+        this.pending_shift = 0;
     }
 
     anim_frame() {
@@ -768,6 +832,11 @@ class GraphicsContext {
         this.update_conn_indicator();
         this.update_stats_hud();
         this.update_crossfades(dt);
+        if (this.drag_knob >= 0) {
+            // Still pressed: keep the human's hold fresh however long the
+            // pointer rests, as a hand on the knob would.
+            this.human_controller.set_value(this.drag_knob, this.drag_value);
+        }
         this.knob_mixer.update(dt);
         this.view.update(dt);
         this.stepped_view.update(dt, this.view, this.stepped_pitch_stops());
@@ -800,6 +869,7 @@ class GraphicsContext {
         const inner_w = footer.clientWidth
             - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
         const cells = cell_w > 0 ? Math.floor(inner_w / cell_w) : 0;
+        this.hud_cell_w = cell_w;
         const entry_cells = Math.floor((cells - HUD_FOOTER_PREFIX_CELLS) / NUM_KNOBS);
         this.hud_bar_cells = Math.max(1, entry_cells - HUD_KNOB_LABEL_CELLS);
 
@@ -809,6 +879,8 @@ class GraphicsContext {
             const label = document.createElement('span');
             label.textContent = String(i + 1).padStart(2, '0');
             const bar = document.createElement('span');
+            bar.className = 'knob-bar';
+            bar.dataset.knob = i;
             children.push(label, bar);
             this.hud_knob_entries.push({ label, bar });
         }
@@ -817,6 +889,35 @@ class GraphicsContext {
         this.hud_knob_levels.fill(-1);
         this.hud_used_knobs = -1;
         this.hud_auto_knobs = -1;
+    }
+
+    // Click or drag along a footer bar to set its knob, as the human
+    // controller would (so the mixer gives it the human's hold and the number
+    // lights orange): the pointer's position along the bar's cells is the
+    // value, 0 at its left edge and 1 at its last cell's right edge, clamped
+    // as the drag runs past either end. The pointer is captured, so a drag
+    // keeps its knob wherever it wanders.
+    on_knob_bar_pointer(e) {
+        if (e.type === 'pointerdown') {
+            const bar = e.target.closest('[data-knob]');
+            if (!bar || e.button !== 0) {
+                return;
+            }
+            this.drag_knob = Number(bar.dataset.knob);
+            e.currentTarget.setPointerCapture(e.pointerId);
+            e.preventDefault();
+        } else if (this.drag_knob < 0) {
+            return;
+        } else if (e.type !== 'pointermove') {
+            // Released: the knob is the human's for HUMAN_HOLD_S more.
+            this.drag_knob = -1;
+            return;
+        }
+        const { bar } = this.hud_knob_entries[this.drag_knob];
+        const bar_w = this.hud_bar_cells * this.hud_cell_w;
+        this.drag_value = bar_w > 0 ?
+            clamp((e.clientX - bar.getBoundingClientRect().left) / bar_w, 0, 1) : 0;
+        this.human_controller.set_value(this.drag_knob, this.drag_value);
     }
 
     // The footer's knob list (see layout_knob_hud), numbered 01-08 as on the
@@ -915,7 +1016,36 @@ class GraphicsContext {
         this.fade_buffer.isXRRenderTarget = true;
     }
 
+    // Draw one scene not yet warmed up to the screen, just before the frame
+    // clears it (so it never shows), compiling its shaders (shadow and
+    // outline passes included) and uploading its buffers now rather than in
+    // its first frame on show, where that took ~60 ms (over a second with
+    // the browser's shader cache cold). One scene per frame, from
+    // WARMUP_DELAY_S on. Straight to the screen, as a shown scene draws, so
+    // it compiles the same programs (three keys them by the target).
+    warm_up_next() {
+        if (this.warm_up_queue === null) {
+            if (performance.now() < this.warm_up_at) {
+                return;
+            }
+            this.warm_up_queue = [...this.scenes.keys()];
+        }
+        const idx = this.warm_up_queue.pop();
+        if (idx === undefined) {
+            return;
+        }
+        this.renderer.setRenderTarget(null);
+        try {
+            this.scenes.get(idx).render(this.renderer, this.buffers[0]);
+        } catch (e) {
+            // A scene not ready to draw unseen just warms up when shown.
+            console.warn(`warm-up of scene ${idx} failed:`, e);
+        }
+    }
+
     render() {
+            this.warm_up_next();
+
             // Render slots back to front (descending), so slot 0 draws on top.
 
             // Clear buffer 0 (background)
@@ -1149,8 +1279,11 @@ class GraphicsContext {
     // Scene-change messages (MIDI/network MsgGotoScene, and the APC knobs 6
     // / 7 bound above) always target the fixed foreground (slot 0, drawn in
     // front) / background (slot 1, behind it) slots, regardless of which
-    // slot the keyboard currently has active (see keydown).
+    // slot the keyboard currently has active (see keydown). They're sent
+    // expecting any shift asked for before them to have happened, so one
+    // still waiting on a fade-out goes now.
     change_scene(scene_idx, bg = false, crossfade = false) {
+        this.apply_pending_shift(true);
         this.set_slot(bg ? 1 : 0, scene_idx, crossfade);
     }
 
@@ -1302,11 +1435,13 @@ class GraphicsContext {
     // avg/peak: mean and peak input level since the last message. spectrum: FFT
     // magnitude bins, linearly spaced in frequency; smoothed: the same,
     // time-averaged. samplerate (Hz) fixes the frequency axis (bin k is at
-    // k * samplerate / FFT_SIZE Hz). Sent by adapter.py's -a/--audio mode.
-    handle_audio_info(avg, peak, spectrum, smoothed, samplerate) {
+    // k * samplerate / FFT_SIZE Hz). peak_lowpass: the peak of the input
+    // low-passed at each of lowpass_hz's cutoffs (Hz, ascending). Sent by
+    // adapter.py's -a/--audio mode.
+    handle_audio_info(avg, peak, spectrum, smoothed, samplerate, peak_lowpass, lowpass_hz) {
         // Same reasoning as handle_beat: only on-screen scenes need it.
         this.for_each_shown_scene((scene) => scene.handle_audio_info(
-            avg, peak, spectrum, smoothed, samplerate));
+            avg, peak, spectrum, smoothed, samplerate, peak_lowpass, lowpass_hz));
     }
 
     get_avg_skew() {

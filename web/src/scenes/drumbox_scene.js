@@ -43,7 +43,7 @@ const JUMP_DURATION_BEATS = 0.5;
 // closing in on it (flat to the face, they still meet it flush).
 const STRIKE_HOLD = 0.04;
 const REBOUND_S = 0.1;
-const TOP_CHANNELS = [1, 3];
+const TOP_CHANNELS = [1];
 const TOP_REST = 3;
 const TOP_STRIKE_VEL = 100;
 const TOP_KICK = 20;

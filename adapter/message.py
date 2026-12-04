@@ -24,6 +24,7 @@ class Msg:
         # it, so each client measures its own round trip (see handler()).
         PING = 12
         BEAT_MODE = 13
+        SHIFT_SLOTS = 14
 
     def __init__(self, msg_type):
         self.msg_type = msg_type
@@ -58,6 +59,17 @@ class MsgGotoScene(Msg):
         self.scene = scene
         self.bg = bg
         self.crossfade = crossfade
+
+
+class MsgShiftSlots(Msg):
+    # Move every scene slot one place: `dir` -1 moves each towards the front
+    # (slot 1 -> slot 0), 1 towards the back. If the slot pushed off the end
+    # is still fading out, the frontend waits for the fade to finish (or for
+    # the next MsgGotoScene, which cuts it short); if it holds a scene, the
+    # shift is dropped.
+    def __init__(self, dir):
+        super().__init__(Msg.Type.SHIFT_SLOTS)
+        self.dir = dir
 
 
 class MsgControlChange(Msg):
@@ -107,14 +119,18 @@ class MsgAudioInfo(Msg):
     # a full-scale sine reads ~0 dB in its bin; `spectrum_smoothed` is the same
     # thing time-averaged (on linear amplitude, before conversion). `samplerate`
     # (Hz) fixes the frequency axis: bin k is at k * samplerate / FFT_SIZE Hz.
+    # `peak_lowpass` is `peak` of the input low-passed at each cutoff in
+    # `lowpass_hz` (Hz, ascending; audio_info.LOWPASS_HZ), in the same order.
     def __init__(self, avg, peak, spectrum,
-                 spectrum_smoothed, samplerate):
+                 spectrum_smoothed, samplerate, peak_lowpass, lowpass_hz):
         super().__init__(Msg.Type.AUDIO_INFO)
         self.avg = avg
         self.peak = peak
         self.spectrum = spectrum
         self.spectrum_smoothed = spectrum_smoothed
         self.samplerate = samplerate
+        self.peak_lowpass = peak_lowpass
+        self.lowpass_hz = lowpass_hz
 
 
 class MsgPerformer(Msg):

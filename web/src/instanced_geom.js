@@ -1,9 +1,6 @@
 "use strict";
 import * as THREE from 'three';
-import {
-    ShaderLoader,
-    ResourceLoader
-} from './util.js';
+import { load_dither, dither_shader } from './dither.js';
 
 // Rotates v by unit quaternion q, using the same (counter-clockwise) sign
 // convention as THREE.Quaternion. A zeroed q (a freshly allocated buffer)
@@ -65,7 +62,7 @@ function create_wireframe_mat() {
 
 
 // dither_alpha: render instance alpha as screen-door transparency through the
-// house 4x4 dither (as DitherFill does) instead of ignoring it, so lit fills
+// house dither (as DitherFill does) instead of ignoring it, so lit fills
 // can fade out while staying opaque (no depth sorting).
 function create_fill_mat(transparent=false, dither_alpha=false) {
 
@@ -94,11 +91,7 @@ function create_fill_mat(transparent=false, dither_alpha=false) {
         "vInstanceColor = instanceColor;",
     ].join("\n");
 
-    const shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-        'glsl/chunks/dither.frag');
-    const shader_load_promise = shader_loader.load();
-
-    return shader_load_promise.then(([dither_pars, dither]) => {
+    return load_dither().then((dither) => {
         const fill_mat = new THREE.MeshLambertMaterial({
             vertexColors: true,
             color: 'white',
@@ -110,6 +103,7 @@ function create_fill_mat(transparent=false, dither_alpha=false) {
         fill_mat.flatShading = false;
 
         fill_mat.onBeforeCompile = (shader) => {
+            dither_shader(shader, dither);
             shader.fragmentShader =
                 shader.fragmentShader.replace(
                     '#include <color_pars_fragment>',
@@ -117,13 +111,7 @@ function create_fill_mat(transparent=false, dither_alpha=false) {
                 ).replace(
                     '#include <color_fragment>',
                     'diffuseColor *= vInstanceColor;' + (dither_alpha ?
-                        '\nif (dither4x4(gl_FragCoord.xy, vInstanceColor.a) < 0.5) discard;' : '')
-                ).replace(
-                    '#include <dithering_pars_fragment>',
-                    dither_pars
-                ).replace(
-                    '#include <dithering_fragment>',
-                    dither
+                        '\nif (dither_cull(vInstanceColor.a)) discard;' : '')
                 );
             shader.vertexShader =
                 shader.vertexShader.replace(
@@ -149,7 +137,7 @@ function create_fill_mat(transparent=false, dither_alpha=false) {
 
 
 // Unlit solid fill in the exact instance color, with instance alpha rendered
-// as screen-door transparency through the house 4x4 ordered dither: each
+// as screen-door transparency through the house dither: each
 // pixel is either fully drawn or discarded, so fading fills dissolve in the
 // dither pattern, stay opaque (no depth sorting), and match the wireframe's
 // color exactly at alpha 1. Pushed back like the lit fill so edges draw on top.
@@ -168,14 +156,14 @@ function create_dither_fill_mat() {
         "}",
     ].join("\n");
 
-    return new ResourceLoader(['glsl/chunks/dither_pars.frag']).load().then(
-        ([dither_pars]) => new THREE.ShaderMaterial({
+    return load_dither().then(
+        (dither) => new THREE.ShaderMaterial({
             vertexShader: vertexShader,
             fragmentShader: [
                 "varying vec4 vColor;",
-                dither_pars,
+                dither.pars,
                 "void main() {",
-                "    if (dither4x4(gl_FragCoord.xy, vColor.a) < 0.5) {",
+                "    if (dither_cull(vColor.a)) {",
                 "        discard;",
                 "    }",
                 "    gl_FragColor = vec4(vColor.rgb, 1.0);",
@@ -193,7 +181,7 @@ function create_dither_fill_mat() {
 // blends for the line draw types and, when transparent_fill is set, for
 // Triangles; an opaque (default) triangle fill ignores instance alpha.
 // DitherFill is an unlit fill in the instance color whose alpha dissolves
-// through the 4x4 dither (see create_dither_fill_mat); LitDitherFill is the
+// through the house dither (see create_dither_fill_mat); LitDitherFill is the
 // lit Triangles fill with its alpha dissolving the same way.
 // Valid types: Lines, LineStrip, Triangles, DitherFill, LitDitherFill
 export class InstancedGeometryCollection {

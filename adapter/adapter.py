@@ -135,37 +135,46 @@ clock_tracker = ClockTracker()
 
 
 NUM_SCENES = 23
+SYNCS_PER_BAR = 4 * 24   # 4/4, 24 MIDI clocks per beat
+# Bars a crossfaded scene change takes in the frontend: mirrors main.js's
+# CROSSFADE_BEATS (16) / 4.
+CROSSFADE_BARS = 4
+# Shortest --cycle, in bars: the foreground fades out from the period's
+# midpoint over CROSSFADE_BARS, and should be gone before the next scene
+# comes in (else the frontend cuts the rest of the fade short).
+MIN_CYCLE_BARS = 2 * CROSSFADE_BARS
+
 
 class SceneCycler:
-    def __init__(self, cycle_interval):
-        self.cycle_interval = cycle_interval * 4 * 24   # 24 syncs per beat
-        self.cur_scenes = [1, 0]  # [fg, bg]
+    """Brings a new scene in every `cycle_bars` bars, always behind the one
+    showing, so a scene stays on screen throughout:
+
+    - bar 0: the new scene fades into the background slot (1), behind the
+      foreground (slot 0);
+    - midpoint: the foreground fades out, revealing the new scene fully;
+    - once that fade is done: the slots shift forward, moving the new scene
+      into the now-empty foreground (instant and invisible: nothing is in
+      front of it) and leaving the background free for the next one. The
+      shift is sent with the fade-out and the frontend holds it until its
+      fade has finished, since dropped frames or a hidden tab can leave its
+      fades behind our clock.
+    """
+    def __init__(self, cycle_bars):
+        self.cycle_interval = cycle_bars * SYNCS_PER_BAR
+        self.fade_out_at = self.cycle_interval // 2
+        self.last_scene = 0  # the latest introduced, so not to repeat it
 
     def check_cycle(self, sync_idx):
-        """Returns a list of MsgGotoScene if it's time to cycle, otherwise None."""
-        if self.cycle_interval == 0 or sync_idx % self.cycle_interval != 0:
-            return None
-
-        fg, bg = self.cur_scenes
-        messages = []
-
-        if fg and bg:
-            # Both have scenes: blank fg
-            self.cur_scenes[0] = 0
-            messages.append(MsgGotoScene(0, False, crossfade=True))
-        else:
-            # At least one blank: add new scene
-            if fg == 0 and bg:
-                # Promote bg to fg first
-                messages.append(MsgGotoScene(bg, False, crossfade=True))
-                self.cur_scenes[0] = bg
-            # Add new scene to bg (or fg if both were blank)
-            new_scene = random.randint(1, NUM_SCENES)
-            target_bg = (self.cur_scenes[0] != 0)
-            self.cur_scenes[1 if target_bg else 0] = new_scene
-            messages.append(MsgGotoScene(new_scene, target_bg, crossfade=True))
-
-        return messages
+        """Returns a list of messages if a cycle step falls on this sync,
+        otherwise None."""
+        phase = sync_idx % self.cycle_interval
+        if phase == 0:
+            self.last_scene = random.choice(
+                [s for s in range(1, NUM_SCENES + 1) if s != self.last_scene])
+            return [MsgGotoScene(self.last_scene, bg=True, crossfade=True)]
+        if phase == self.fade_out_at:
+            return [MsgGotoScene(0, bg=False, crossfade=True), MsgShiftSlots(-1)]
+        return None
 
     def check_advance(self, sync_idx):
         """Returns a MsgAdvanceSceneState if we're at the halfway point between scene changes."""
@@ -750,15 +759,15 @@ async def main_loop_fake(tempo, cycle=0):
 
 async def main_loop_audio(device, infer_beat=False):
     """Open the given (index, name) audio input device and broadcast a
-    MsgAudioInfo at AUDIO_INFO_HZ carrying the interval's average/peak amplitude
-    and the raw FFT magnitude spectrum. The sounddevice callback runs on its own
+    MsgAudioInfo at AUDIO_INFO_HZ carrying the interval's average/peak amplitude,
+    its low-passed peaks and the raw FFT magnitude spectrum. The sounddevice callback runs on its own
     audio thread and only accumulates; the FFT and the broadcast happen here on
     the asyncio loop thread, so the realtime audio thread never stalls.
 
     With infer_beat, the same spectrum also drives a BeatDetector, broadcasting
     a MsgBeat whenever one of audio_info.BEAT_BANDS jumps above its threshold."""
     import sounddevice as sd
-    from audio_info import AudioAnalyzer, BeatDetector, amp_to_db
+    from audio_info import AudioAnalyzer, BeatDetector, amp_to_db, LOWPASS_HZ
 
     device_idx, device_name = device
     # Run at the device's own default rate, passed explicitly so the analyzer
@@ -792,7 +801,7 @@ async def main_loop_audio(device, infer_beat=False):
             now = time.monotonic()
             # Levels come back linear; the beat detector wants true power, and
             # amp_to_db() converts for the wire (see audio_info.DB_FLOOR).
-            avg, peak, spectrum, smoothed = analyzer.take_snapshot(now)
+            avg, peak, lowpass, spectrum, smoothed = analyzer.take_snapshot(now)
             if detector is not None:
                 # Beats first: they're time-critical, the audio info is not.
                 for band, energy, ratio in detector.update(spectrum, now):
@@ -800,7 +809,8 @@ async def main_loop_audio(device, infer_beat=False):
                     log_line(f"beat {band.name:6s} ch{band.channel:<2d} "
                              f"{ratio:5.2f}x avg (energy {energy:.2e})")
             msg = MsgAudioInfo(amp_to_db(avg), amp_to_db(peak),
-                               amp_to_db(spectrum), amp_to_db(smoothed), samplerate)
+                               amp_to_db(spectrum), amp_to_db(smoothed), samplerate,
+                               amp_to_db(lowpass), LOWPASS_HZ)
             broadcast(msg)
             next_tick += period
             await asyncio.sleep(max(0.0, next_tick - time.monotonic()))
@@ -823,7 +833,11 @@ async def main():
                              'visuals back or forward against the music')
     parser.add_argument('-d', '--device', type=str, help='Receive MIDI messages on specified tty (default /dev/ttyserial0)')
     parser.add_argument('-r', '--rtmidi', type=str, help='Use rtmidi with specified MIDI device (string e.g. Volt)')
-    parser.add_argument('-c', '--cycle', type=int, default=0, help='Periodically cycle scenes every N bars. Default is 0 (do not cycle).')
+    parser.add_argument('-c', '--cycle', type=int, default=0,
+                        help='Bring in a new scene every N bars: it fades in '
+                             'behind the current one, which then fades out '
+                             f'to reveal it. At least {MIN_CYCLE_BARS}. '
+                             'Default is 0 (do not cycle).')
     parser.add_argument('-a', '--audio', type=str, metavar='PATTERN',
                         help='Open the audio input device whose name contains '
                              'PATTERN (case-insensitive; must match exactly one) '
@@ -852,6 +866,11 @@ async def main():
     args_count = sum(x is not None for x in [args.fake, args.device, args.rtmidi])
     if args_count != 1 and args.audio != None:
         print('Error: must specify exactly one of --fake, --device, or --rtmidi')
+        exit(1)
+
+    if 0 < args.cycle < MIN_CYCLE_BARS:
+        print(f'Error: --cycle must be at least {MIN_CYCLE_BARS} bars, to fit '
+              'the fade in and fade out')
         exit(1)
 
     if args.fake == FAKE_TAP_TEMPO and not sys.stdin.isatty():

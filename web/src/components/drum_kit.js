@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { Component } from '../components/component.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
-import { ShaderLoader } from '../util.js';
+import { load_dither, dithered } from '../dither.js';
 
 
 // Animation constants
@@ -386,10 +386,6 @@ export class DrumKit extends Component {
             stl_loader.loadAsync(`stl/drums/${name}.stl`).then(geometry => ({ name, geometry }))
         );
 
-        const shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-            'glsl/chunks/dither.frag');
-        const shader_load_promise = shader_loader.load();
-
         this.light = new THREE.DirectionalLight("blue", 4.0);
         this.light.position.set(0, 100, -100);
         this.light.castShadow = true;
@@ -432,11 +428,8 @@ export class DrumKit extends Component {
           return tex;
         };
 
-        Promise.all([Promise.all(stl_promises), shader_load_promise]).then(
-            (results) => {
-                const stl_results = results[0];
-                const dither_pars = results[1][0];
-                const dither = results[1][1];
+        Promise.all([Promise.all(stl_promises), load_dither()]).then(
+            ([stl_results, dither]) => {
 
                 // Build geometry lookup object
                 const geometries = {};
@@ -463,16 +456,7 @@ export class DrumKit extends Component {
                 );
 
                 for (const mat of [this.fill_mat, this.checkerMat]) {
-                    mat.onBeforeCompile = (shader) => {
-                        shader.fragmentShader =
-                            shader.fragmentShader.replace(
-                                '#include <dithering_pars_fragment>',
-                                dither_pars
-                            ).replace(
-                                '#include <dithering_fragment>',
-                                dither
-                            );
-                    };
+                    dithered(mat, dither);
                 }
 
                 // Create drum pieces

@@ -15,9 +15,9 @@ import {
     create_instanced_cube,
     make_wireframe_cylinder,
     make_wireframe_circle,
-    ShaderLoader,
     Spark,
 } from '../util.js';
+import { load_dither, dither_shader } from '../dither.js';
 import { SparkPool } from '../components/spark_pool.js';
 
 // Rotation (rad): yaw in lockstep with the other stepped scenes (see
@@ -128,27 +128,11 @@ export class IceCreamScene extends Scene {
             this.brain_group.add(light);
         }
 
-        const shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-            'glsl/chunks/dither.frag');
-        const shader_load_promise = shader_loader.load();
-
         const cone_loader = new STLLoader();
         const cone_load_promise = cone_loader.loadAsync('stl/ice-cream-cone.stl');
 
-        Promise.all([shader_load_promise, cone_load_promise]).then(
-            ([[dither_pars, dither], cone_geom]) => {
-                // Shade through the house dither instead of smooth gradients.
-                const dither_shading = (shader) => {
-                    shader.fragmentShader =
-                        shader.fragmentShader.replace(
-                            '#include <dithering_pars_fragment>',
-                            dither_pars
-                        ).replace(
-                            '#include <dithering_fragment>',
-                            dither
-                        );
-                };
-
+        Promise.all([load_dither(), cone_load_promise]).then(
+            ([dither, cone_geom]) => {
                 // Cones: opaque, so depth sorts them, with each one's fade
                 // (an instance attribute) dissolving it through the dither.
                 const num_cones = CONES_PER_SIDE * CONES_PER_SIDE;
@@ -165,7 +149,7 @@ export class IceCreamScene extends Scene {
                     polygonOffsetUnits: 1,
                 });
                 cone_mat.onBeforeCompile = (shader) => {
-                    dither_shading(shader);
+                    dither_shader(shader, dither, 'varying float v_alpha;');
                     shader.vertexShader = shader.vertexShader.replace(
                         '#include <common>',
                         'attribute float instance_alpha;\nvarying float v_alpha;\n#include <common>'
@@ -174,9 +158,9 @@ export class IceCreamScene extends Scene {
                         '#include <begin_vertex>\nv_alpha = instance_alpha;'
                     );
                     shader.fragmentShader = shader.fragmentShader.replace(
-                        'void main() {',
-                        'varying float v_alpha;\nvoid main() {\n' +
-                        'if (dither4x4(gl_FragCoord.xy, v_alpha) < 0.5) discard;'
+                        '#include <clipping_planes_fragment>',
+                        '#include <clipping_planes_fragment>\n' +
+                        'if (dither_cull(v_alpha)) discard;'
                     );
                 };
                 this.cones = new THREE.InstancedMesh(cone_inst_geom, cone_mat, num_cones);

@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { ContourScan } from './contour_scan.js';
-import { lerp_scalar, ease, clamp, ShaderLoader } from '../util.js';
+import { lerp_scalar, ease, clamp } from '../util.js';
+import { load_dither, dither_shader, dithered } from '../dither.js';
 
 // David's head (a scan, stl/david_head.stl: Y up, face towards +z, ~28 units
 // tall; cleaned and decimated from models/david_head.stl by
@@ -173,10 +174,10 @@ export class Head extends THREE.Group {
         this.brain_mat = null;      // once loaded
 
         Promise.all([
-            new ShaderLoader('glsl/chunks/dither_pars.frag', 'glsl/chunks/dither.frag').load(),
+            load_dither(),
             new STLLoader().loadAsync('stl/david_head.stl'),
             new STLLoader().loadAsync('stl/brain.stl'),
-        ]).then(([[dither_pars, dither], geom, brain_geom]) => {
+        ]).then(([dither, geom, brain_geom]) => {
             // Face it squarely down +z, centred over the origin, underside on it.
             geom.rotateY(MODEL_YAW);
             geom.computeBoundingBox();
@@ -197,6 +198,7 @@ export class Head extends THREE.Group {
             });
             fill_mat.onBeforeCompile = (shader) => {
                 Object.assign(shader.uniforms, this.band_uniforms);
+                dither_shader(shader, dither);
                 shader.uniforms.face_light_dir = { value: FACE_LIGHT_DIR };
                 shader.uniforms.face_light_gain = { value: FACE_LIGHT_GAIN };
                 shader.uniforms.ambient_gain = { value: AMBIENT_GAIN };
@@ -230,12 +232,6 @@ export class Head extends THREE.Group {
                     'outgoingLight += diffuseColor.rgb * ambient_gain;\n' +
                     'outgoingLight *= v_cavity;\n' +
                     '#include <opaque_fragment>'
-                ).replace(
-                    '#include <dithering_pars_fragment>',
-                    dither_pars
-                ).replace(
-                    '#include <dithering_fragment>',
-                    dither
                 );
             };
             geom.setAttribute('cavity', cavity_attribute(geom));
@@ -261,18 +257,9 @@ export class Head extends THREE.Group {
             brain_geom.computeBoundingBox();
             const brain_centre = brain_geom.boundingBox.getCenter(new THREE.Vector3());
             brain_geom.translate(-brain_centre.x, -brain_centre.y, -brain_centre.z);
-            const brain_mat = this.brain_mat = new THREE.MeshLambertMaterial({
+            const brain_mat = this.brain_mat = dithered(new THREE.MeshLambertMaterial({
                 color: BRAIN_COLOR,
-            });
-            brain_mat.onBeforeCompile = (shader) => {
-                shader.fragmentShader = shader.fragmentShader.replace(
-                    '#include <dithering_pars_fragment>',
-                    dither_pars
-                ).replace(
-                    '#include <dithering_fragment>',
-                    dither
-                );
-            };
+            }), dither);
             const brain = new THREE.Mesh(brain_geom, brain_mat);
             brain.scale.setScalar(scale * BRAIN_FIT);
             brain.position.copy(BRAIN_POS).multiplyScalar(scale);

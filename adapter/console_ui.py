@@ -53,6 +53,7 @@ MSG_STYLE = {
     Msg.Type.BEAT:                ('BEAT',    'cyan'),
     Msg.Type.GOTO_SCENE:          ('SCENE',   'magenta'),
     Msg.Type.ADVANCE_SCENE_STATE: ('ADVANCE', 'yellow'),
+    Msg.Type.SHIFT_SLOTS:         ('SHIFT',   'magenta'),
     Msg.Type.POSE:                ('POSE',    'blue'),
     Msg.Type.AUDIO_INFO:          ('AUDIO',   'dim'),
     Msg.Type.PERFORMER:           ('ACT',     'white'),
@@ -83,6 +84,8 @@ def describe(msg):
         return f'scene {msg.scene} -> {"background" if msg.bg else "foreground"}'
     if t == Msg.Type.ADVANCE_SCENE_STATE:
         return f'{msg.steps:+d}'
+    if t == Msg.Type.SHIFT_SLOTS:
+        return f'slots {"forward" if msg.dir < 0 else "back"}'
     if t == Msg.Type.POSE:
         return f'{len(msg.skeletons)} skeleton(s)'
     if t == Msg.Type.AUDIO_INFO:

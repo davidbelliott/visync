@@ -18,9 +18,9 @@ import {
     create_instanced_cube,
     make_wireframe_circle,
     create_instanced_cube_templates,
-    ShaderLoader,
-    Spark
+    Spark,
 } from '../util.js';
+import { load_dither, dithered } from '../dither.js';
 import { SparkPool } from '../components/spark_pool.js';
 
 // Rotation (rad), stepping in lockstep with the spinning robots scene: yaw
@@ -221,15 +221,9 @@ export class CubeTubesScene extends Scene {
 
         const stl_loader = new STLLoader();
         const stl_load_promise = stl_loader.loadAsync('stl/cube-locking.stl');
-        const shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-            'glsl/chunks/dither.frag');
-        const shader_load_promise = shader_loader.load();
 
-        Promise.all([stl_load_promise, shader_load_promise]).then(
-            (results) => {
-                const geometry = results[0];
-                const dither_pars = results[1][0];
-                const dither = results[1][1];
+        Promise.all([stl_load_promise, load_dither()]).then(
+            ([geometry, dither]) => {
 
                 this.fill_mat = new THREE.MeshLambertMaterial({
                     color: this.object_color,
@@ -246,16 +240,7 @@ export class CubeTubesScene extends Scene {
                 this.tube_mat.flatShading = false;
 
                 for (const mat of [this.fill_mat, this.tube_mat]) {
-                    mat.onBeforeCompile = (shader) => {
-                        shader.fragmentShader =
-                            shader.fragmentShader.replace(
-                                '#include <dithering_pars_fragment>',
-                                dither_pars
-                            ).replace(
-                                '#include <dithering_fragment>',
-                                dither
-                            );
-                    };
+                    dithered(mat, dither);
                 }
 
                 // Add cube assembly

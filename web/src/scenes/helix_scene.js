@@ -1,19 +1,23 @@
 import * as THREE from 'three';
 import { Scene, MIDI_SYNCS_PER_BEAT } from './scene.js';
-import { ShaderLoader, PhaseLockedBeats, clamp } from '../util.js';
+import { PhaseLockedBeats, clamp } from '../util.js';
+import { load_dither, dithered } from '../dither.js';
 import { ISOMETRIC_TILT } from '../stepped_rotation.js';
+import { CH_EXPAND_X } from '../controller_map.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 
-// The helix's radius is the audio amplitude (MsgAudioInfo's `peak`, dBFS,
-// from adapter.py -a), scrolling down it: the top (tau = 1) is now, and each
-// point lower down is the amplitude HISTORY_SPAN_S * (1 - tau) ago. This
+// One horizontal helix across the frame, mirrored about its opening at the
+// centre: its radius is the audio amplitude (MsgAudioInfo's `peak`, dBFS,
+// from adapter.py -a), flowing out from the opening to both ends while the
+// whole coil turns one way. The opening is now, and each point a fraction f
+// of the way out to either end is the amplitude HISTORY_SPAN_S * f ago. This
 // level and below draws the strands on the axis, AMP_DB_MAX and above at full
 // radius, linear in dB between, so the helix follows the music's loudness as
 // heard. -60 dBFS sits just above a quiet room's noise.
 const AMP_DB_MIN = -60;
 // 0 dBFS = digital full scale.
 const AMP_DB_MAX = 0;
-// Radius (world units, before the curve's scale) at AMP_DB_MAX: the old
+// Radius (world units) at AMP_DB_MAX: the old
 // beat pulse's peak, spanning the frame at the default zoom.
 const MAX_RADIUS = 5;
 // Easing time constants (s) onto the latest amplitude: a near-instant attack
@@ -25,15 +29,22 @@ const AMP_RELEASE_TAU_S = 0.12;
 // corners and per-message jitter, so the history reads as smooth swells
 // rather than a jagged trace, while a kick still rises within ~0.1 s.
 const AMP_LPF_TAU_S = 0.04;
+// Knob 3 (CH_EXPAND_X, "04" in the HUD) low-passes the audio the amplitude
+// is taken from: at the top of its travel the full-band peak, at the bottom
+// only what gets through the adapter's lowest cutoff (50 Hz: the kick and
+// sub-bass), sweeping the octave ladder between (audio_info.LOWPASS_HZ, its
+// peaks interpolated in dB) so the helix narrows from the whole mix onto the
+// low end. Full band until the knob moves.
+const CH_AMP_CUTOFF = CH_EXPAND_X;
 // No audio message for this long (s), e.g. the adapter stopped: treat it as
 // silence, so the helix collapses instead of freezing at the last level.
 const AUDIO_STALE_S = 0.25;
-// Turns along the whole helix, and its rise per turn (world units, before
-// the curve's scale): 40 tightly wound turns over 40 units, so the history
-// reads as a dense coil.
+// Turns from the opening out to each end, and the rise per turn (world
+// units): 40 tightly wound turns over 40 units, so the history reads as a
+// dense coil.
 const HELIX_TURNS = 40;
 const TURN_RISE = 1;
-// Line vertices along the whole helix: ~50 a turn keeps it round.
+// Line vertices from the opening out to each end: ~50 a turn keeps it round.
 const NUM_VERTICES = 2048;
 // Seconds of amplitude history over the helix's whole length: changes
 // travel down at 20 units/s (HELIX_TURNS * TURN_RISE / this), so ~0.35 s
@@ -44,59 +55,20 @@ const HISTORY_SPAN_S = 2;
 const HISTORY_RATE_HZ = 240;
 // Ring capacity: the whole span, plus a sample either side for interpolation.
 const HISTORY_LEN = Math.ceil(HISTORY_SPAN_S * HISTORY_RATE_HZ) + 2;
-// Layouts (scene states, arrow keys): one horizontal helix across the frame,
-// twice the length, whose opening is at its middle (the centre of the frame)
-// so the history flows out to both ends while the whole coil turns one way;
-// or the helix hanging down from its opening near the top of the frame.
-const STATE_OUTWARD = 0;
-const STATE_SINGLE = 1;
-const NUM_STATES = 2;
-// Single layout: height of the helix's top (its opening, where the live
-// amplitude enters), as a fraction of the frame above centre (0.5 = the top
-// edge): near the top so most of the screen shows the history scrolling
-// down, with room left for the opening's spread when pitched towards the
-// viewer.
-const TOP_Y_FRACTION = 0.35;
+// Turns of the whole coil per beat, so it spins in step with the music.
+const TURNS_PER_BEAT = 1;
 
-// Double Helix Curve
-class HelixCurve extends THREE.Curve {
-    constructor(scale) {
-        super();
-        this.scale = scale;
-        this.turns_per_length = HELIX_TURNS;
-        this.turns_per_beat = 1;
-    }
-
-    // time: beats elapsed, so the helix turns turns_per_beat a beat.
-    getAngle(tau, time) {
-        const t = tau * this.turns_per_length + time * this.turns_per_beat;
-        return 2 * Math.PI * t;
-    }
-
-    getHeight(tau) {
-        const t = tau * this.turns_per_length;
-        return TURN_RISE * (t - this.turns_per_length); // 0 at the top (tau = 1)
-    }
-
-    // radius: world units before scale. target: written in place, so the
-    // per-frame vertex loop doesn't allocate.
-    getPointWithRadius(tau, time, radius, target = new THREE.Vector3()) {
-        const angle = this.getAngle(tau, time);
-        const x = radius * Math.cos(angle);
-        const z = -radius * Math.sin(angle);
-        const y = this.getHeight(tau);
-        return target.set(x, y, z).multiplyScalar(this.scale);
-    }
-
-    getPoint(tau, target) {
-        return this.getPointWithRadius(tau, 0, 0, target);
-    }
+// A strand's angle (rad) about the helix's axis at s (-1..1 along it, the
+// opening at 0) after `beats` beats: HELIX_TURNS turns from the opening to
+// each end, the whole coil turning TURNS_PER_BEAT a beat.
+function helix_angle(s, beats) {
+    return 2 * Math.PI * (beats * TURNS_PER_BEAT - s * HELIX_TURNS);
 }
 
-// Rotation (rad) about the group origin (the outward layout's centre, or
-// the single helix's opening), identical to the
-// spinning robots scene's so the two step in lockstep: yaw every 45 deg from a
-// quarter-turn diagonal base, pitch starting tilted towards the viewer.
+// Rotation (rad) about the group origin (the helix's opening, at the frame's
+// centre), identical to the spinning robots scene's so the two step in
+// lockstep: yaw every 45 deg from a quarter-turn diagonal base, pitch
+// starting tilted towards the viewer.
 const YAW_BASE = Math.PI / 4;
 const PITCH_BASE = ISOMETRIC_TILT;
 // Pitches the helix allows: the isometric tilt up or down, never level,
@@ -107,7 +79,7 @@ const HELIX_PITCHES = [-ISOMETRIC_TILT, ISOMETRIC_TILT];
 
 export class HelixScene extends Scene {
     constructor(context) {
-        super(context, 'helix', NUM_STATES);
+        super(context, 'helix');
         this.frustum_size = 10;
         this.cam_orth = new THREE.OrthographicCamera(
             -this.frustum_size / 2,
@@ -129,60 +101,27 @@ export class HelixScene extends Scene {
 
         const material = new THREE.LineBasicMaterial({ color: "white" });
 
-        // One strand's geometry, drawn twice: the second copy is turned a
-        // half turn about the axis.
-        this.curve = new HelixCurve(1);
+        // One strand along x from -length to +length (vertex NUM_VERTICES - 1
+        // at the centre), filled in by update_helix, and its partner a half
+        // turn about the x axis. Not frustum-culled: its bounding sphere
+        // would be computed once, before any radius.
         this.geom = new THREE.BufferGeometry();
-        this.geom.setFromPoints(this.curve.getPoints(NUM_VERTICES - 1));
-
-        // Single layout: both strands hanging down from the opening at the
-        // group's origin.
-        this.single_group = new THREE.Group();
-        const line = new THREE.Line(this.geom, material);
-        const line2 = line.clone();
-        line2.rotation.y = Math.PI;
-        this.single_group.add(line, line2);
-        this.base_group.add(this.single_group);
-
-        // Outward layout: one strand along x from -length to +length (vertex
-        // NUM_VERTICES - 1 at the centre), filled in by update_outward, and
-        // its partner a half turn about the x axis. Not frustum-culled: its
-        // bounding sphere would be computed once, before any radius.
-        this.outward_geom = new THREE.BufferGeometry();
-        this.outward_geom.setAttribute('position', new THREE.BufferAttribute(
+        this.geom.setAttribute('position', new THREE.BufferAttribute(
             new Float32Array((2 * NUM_VERTICES - 1) * 3), 3));
-        this.outward_group = new THREE.Group();
-        const outward_line = new THREE.Line(this.outward_geom, material);
-        outward_line.frustumCulled = false;
-        const outward_line2 = outward_line.clone();
-        outward_line2.rotation.x = Math.PI;
-        this.outward_group.add(outward_line, outward_line2);
-        this.base_group.add(this.outward_group);
-        this.state_transition(null, this.cur_state_idx);
+        const line = new THREE.Line(this.geom, material);
+        line.frustumCulled = false;
+        const line2 = line.clone();
+        line2.rotation.x = Math.PI;
+        this.base_group.add(line, line2);
 
         // Create the vectors (arrows)
         {
             this.vectors = [];
             const vector_loader = new STLLoader();
-            const shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-                'glsl/chunks/dither.frag');
             const vector_loader_promise = vector_loader.loadAsync('stl/vector.stl');
-            const shader_loader_promise = shader_loader.load();
-            Promise.all([vector_loader_promise, shader_loader_promise]).then((results) => {
-                    const geom = results[0];
-                    const dither_pars = results[1][0];
-                    const dither = results[1][1];
-                    this.vector_mat = new THREE.MeshLambertMaterial({ color: 'blue' });
-                    this.vector_mat.onBeforeCompile = (shader) => {
-                        shader.fragmentShader =
-                            shader.fragmentShader.replace(
-                                '#include <dithering_pars_fragment>',
-                                dither_pars
-                            ).replace(
-                                '#include <dithering_fragment>',
-                                dither
-                            );
-                    };
+            Promise.all([vector_loader_promise, load_dither()]).then(([geom, dither]) => {
+                    this.vector_mat = dithered(
+                        new THREE.MeshLambertMaterial({ color: 'blue' }), dither);
                     for (let i = 0; i < 2; i++) {
                         const vector = new THREE.Mesh(geom, this.vector_mat);
                         vector.scale.multiplyScalar(1 / 100);
@@ -211,13 +150,16 @@ export class HelixScene extends Scene {
         this.envelope = 0;
         this.target_radius = 0;
         this.last_audio_s = -Infinity;
+        // Where knob 3 sits on the ladder of low-passed peaks plus the full
+        // band (see CH_AMP_CUTOFF): 0 = the lowest cutoff, 1 = full band.
+        this.amp_cutoff = 1;
+        this.bind(CH_AMP_CUTOFF, (v) => { this.amp_cutoff = v; });
         // The top radius's history, sample k recorded at k / HISTORY_RATE_HZ
         // s of scene time (ring, indexed k % HISTORY_LEN; 0 before the start),
         // the scene time now, and the samples recorded so far.
         this.history = new Float32Array(HISTORY_LEN);
         this.history_time = 0;
         this.history_count = 0;
-        this.vertex = new THREE.Vector3();
 
         // The shared view zoom scales this camera (see Scene.bind_zoom).
         this.bind_zoom();
@@ -236,14 +178,10 @@ export class HelixScene extends Scene {
         this.record_history(prev_radius, dt);
 
         const curve_time = this.spin_beats.advance(dt, this.get_local_bpm());
-        if (this.cur_state_idx == STATE_OUTWARD) {
-            this.update_outward(curve_time);
-        } else {
-            this.update_single(curve_time);
-        }
+        this.update_helix(curve_time);
 
         for (let i = 0; i < this.vectors.length; i++) {
-            const angle = this.curve.getAngle(1, curve_time);
+            const angle = helix_angle(0, curve_time);
             const x = this.radius * Math.cos(angle);
             const y = 1 + (2 * i - 1);
             const z = -this.radius * Math.sin(angle);
@@ -251,33 +189,18 @@ export class HelixScene extends Scene {
         }
     }
 
-    // The hanging helix: tau = 1 (the opening) at the top is now.
-    update_single(curve_time) {
+    // s runs -1..1 along the helix, the opening (now) at s = 0 and each
+    // side the history at distance |s|, so bulges travel out to both ends at
+    // the same speed while the coil, unbroken through the opening, turns one
+    // way.
+    update_helix(curve_time) {
         const positions = this.geom.getAttribute('position');
-        for (let i = 0; i < positions.count; i++) {
-            const t_norm = i / (positions.count - 1);
-            const radius = this.radius_ago((1 - t_norm) * HISTORY_SPAN_S);
-            const p = this.curve.getPointWithRadius(t_norm, curve_time, radius, this.vertex);
-            positions.setXYZ(i, p.x, p.y, p.z);
-        }
-        positions.needsUpdate = true;
-    }
-
-    // The horizontal helix: s runs -1..1 along it, the opening (now) at
-    // s = 0 and each side the hanging helix's history at distance |s|, so
-    // bulges travel out to both ends at the same speed. Its angle is the
-    // hanging helix's at tau = 1 - s continued past the opening, so the coil
-    // is unbroken and the whole of it turns the same way. The hanging
-    // helix's (x, height, z) lie here as (height, y, z), its height being
-    // -s * length on the +x side.
-    update_outward(curve_time) {
-        const positions = this.outward_geom.getAttribute('position');
         const half = NUM_VERTICES - 1;
         const length = HELIX_TURNS * TURN_RISE;
         for (let i = 0; i < positions.count; i++) {
             const s = (i - half) / half;
             const radius = this.radius_ago(Math.abs(s) * HISTORY_SPAN_S);
-            const angle = this.curve.getAngle(1 - s, curve_time);
+            const angle = helix_angle(s, curve_time);
             positions.setXYZ(i, s * length, radius * Math.cos(angle), -radius * Math.sin(angle));
         }
         positions.needsUpdate = true;
@@ -313,20 +236,26 @@ export class HelixScene extends Scene {
 
     // The input is what the room hears now, so unlike beats it isn't
     // latency-delayed.
-    handle_audio_info(avg, peak, spectrum, smoothed, samplerate) {
+    handle_audio_info(avg, peak, spectrum, smoothed, samplerate, peak_lowpass) {
         this.last_audio_s = performance.now() / 1000;
-        const level = clamp((peak - AMP_DB_MIN) / (AMP_DB_MAX - AMP_DB_MIN), 0, 1);
+        const db = this.cutoff_peak_db(peak, peak_lowpass ?? []);
+        const level = clamp((db - AMP_DB_MIN) / (AMP_DB_MAX - AMP_DB_MIN), 0, 1);
         this.target_radius = level * MAX_RADIUS;
     }
 
-    // Show the state's layout: the horizontal helix turning about the
-    // frame's centre, or the hanging one turning about its opening near the
-    // top.
-    state_transition(old_state_idx, new_state_idx) {
-        const outward = new_state_idx == STATE_OUTWARD;
-        this.outward_group.visible = outward;
-        this.single_group.visible = new_state_idx == STATE_SINGLE;
-        this.base_group.position.set(0, outward ? 0 : this.frustum_size * TOP_Y_FRACTION, 0);
+    // The peak (dBFS) at knob 3's cutoff: its position along the ladder of
+    // low-passed peaks (lowest cutoff first) with the full-band peak on top,
+    // evenly spaced, interpolated between the neighbours either side.
+    cutoff_peak_db(peak, peak_lowpass) {
+        const steps = peak_lowpass.length;  // ladder rungs above the lowest
+        const pos = this.amp_cutoff * steps;
+        const i = Math.min(Math.floor(pos), steps - 1);
+        if (i < 0) {
+            return peak;    // no ladder (an older adapter): full band only
+        }
+        const lo = peak_lowpass[i];
+        const hi = i + 1 < steps ? peak_lowpass[i + 1] : peak;
+        return lo + (pos - i) * (hi - lo);
     }
 
     handle_sync_raw(sync_rate_hz, sync_idx) {

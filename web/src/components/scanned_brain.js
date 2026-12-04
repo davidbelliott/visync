@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { ContourScan } from './contour_scan.js';
-import { lerp_scalar, ease, clamp, ShaderLoader } from '../util.js';
+import { lerp_scalar, ease, clamp } from '../util.js';
+import { load_dither, dither_shader } from '../dither.js';
 
 // The brain drawn as a scan: cyan contour lines (ContourScan) scrolling up
 // over a lit, dithered fill cut into alternating bands, and a scan contour
@@ -51,9 +52,9 @@ export class ScannedBrain extends THREE.Group {
         this.fill_mat = null;       // once loaded
 
         Promise.all([
-            new ShaderLoader('glsl/chunks/dither_pars.frag', 'glsl/chunks/dither.frag').load(),
+            load_dither(),
             new STLLoader().loadAsync('stl/brain.stl'),
-        ]).then(([[dither_pars, dither], geom]) => {
+        ]).then(([dither, geom]) => {
             // Fill behind the contours, hiding the far side's, in every other
             // band between them: a stack of open rings, its inside showing
             // (double-sided) through the gaps, shaded through the house
@@ -68,6 +69,7 @@ export class ScannedBrain extends THREE.Group {
             });
             fill_mat.onBeforeCompile = (shader) => {
                 Object.assign(shader.uniforms, this.fill_uniforms);
+                dither_shader(shader, dither);
                 shader.vertexShader = shader.vertexShader.replace(
                     '#include <common>',
                     'varying float v_height;\n#include <common>'
@@ -76,12 +78,6 @@ export class ScannedBrain extends THREE.Group {
                     '#include <begin_vertex>\nv_height = position.y;'
                 );
                 shader.fragmentShader = shader.fragmentShader.replace(
-                    '#include <dithering_pars_fragment>',
-                    dither_pars
-                ).replace(
-                    '#include <dithering_fragment>',
-                    dither
-                ).replace(
                     'void main() {',
                     'uniform float slice_offset;\nuniform float slice_spacing;\n' +
                     'varying float v_height;\nvoid main() {\n' +

@@ -11,6 +11,7 @@ import {
     load_texture,
     ResourceLoader
 } from '../util.js';
+import { load_dither } from '../dither.js';
 import { SVGLoader } from "three/examples/jsm/loaders/SVGLoader";
 
 const USE_SHADER = true;
@@ -117,8 +118,9 @@ export class GlyphWalkScene extends Scene {
 
         // Create top-level scene
         this.shader_loader = new ResourceLoader(['glsl/glyph_walk.vert', 'glsl/glyph_walk.frag']);
-        Promise.all([this.shader_loader.load(), load_texture('img/glyph_walk.png')]).then(
-            ([[vertex_shader, fragment_shader], texture]) => {
+        Promise.all([this.shader_loader.load(), load_dither(),
+            load_texture('img/glyph_walk.png')]).then(
+            ([[vertex_shader, fragment_shader], dither, texture]) => {
             texture.minFilter = THREE.NearestFilter;
             texture.magFilter = THREE.NearestFilter;
             this.uniforms = {
@@ -132,7 +134,7 @@ export class GlyphWalkScene extends Scene {
             let material = new THREE.ShaderMaterial({
                 uniforms: this.uniforms,
                 vertexShader: vertex_shader,
-                fragmentShader: fragment_shader,
+                fragmentShader: fragment_shader.replace('// @dither_pars', dither.pars),
                 transparent: true,
             });
             //material = new THREE.MeshBasicMaterial({ color: "red" });

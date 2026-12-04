@@ -5,11 +5,11 @@ import {
     create_instanced_cube,
     make_wireframe_special,
     make_point_cloud,
-    ShaderLoader,
     BeatClock,
     Spark,
     rand_int,
 } from "../util.js";
+import { load_dither, dithered } from '../dither.js';
 import { SparkPool } from '../components/spark_pool.js';
 
 function radial_wave(u, v, target, t) {
@@ -45,16 +45,12 @@ export class ParamSurfaceScene extends Scene {
             radial_wave(u, v, target, 0);
         };
 
-        const shader_loader = new ShaderLoader('glsl/chunks/dither_pars.frag',
-            'glsl/chunks/dither.frag');
-        const shader_load_promise = shader_loader.load();
-
         this.meshes = [];
 
         const pos_range = 150;
         const num_surfaces = 5;
         const num_spheres = 10;
-        shader_load_promise.then(([dither_pars, dither]) => {
+        load_dither().then((dither) => {
             const meshMaterial = new THREE.MeshPhongMaterial({
                 color: "white",
                 shininess: 20,
@@ -65,16 +61,7 @@ export class ParamSurfaceScene extends Scene {
                 depthTest: false,
             });
             meshMaterial.side = THREE.DoubleSide;
-
-            meshMaterial.onBeforeCompile = (shader) => {
-                shader.fragmentShader = shader.fragmentShader.replace(
-                    '#include <dithering_pars_fragment>',
-                    dither_pars
-                ).replace(
-                    '#include <dithering_fragment>',
-                    dither
-                );
-            };
+            dithered(meshMaterial, dither);
             this.geom = new ParametricGeometry(radialWave, 32, 32);
 
             for (let i = 0; i < num_surfaces; i++) {

@@ -131,6 +131,16 @@ canvas {
     background-color: black;
     white-space: pre;
     overflow: hidden;
+    /* Its bars are dragged (on_knob_bar_pointer in main.js): no text
+       selection, and no scrolling or zooming the page under a touch. */
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+}
+
+/* A footer knob bar: click or drag along it to set the knob. */
+.knob-bar {
+    cursor: ew-resize;
 }
 
 /* Header fields that act when clicked (see index.html). */

@@ -134,7 +134,7 @@ class ClockTracker:
 clock_tracker = ClockTracker()
 
 
-NUM_SCENES = 23
+NUM_SCENES = 25
 SYNCS_PER_BAR = 4 * 24   # 4/4, 24 MIDI clocks per beat
 # Bars a crossfaded scene change takes in the frontend: mirrors main.js's
 # CROSSFADE_BEATS (16) / 4.
@@ -157,31 +157,34 @@ class SceneCycler:
       front of it) and leaving the background free for the next one. The
       shift is sent with the fade-out and the frontend holds it until its
       fade has finished, since dropped frames or a hidden tab can leave its
-      fades behind our clock.
+      fades behind our clock. The scenes' states also advance at the
+      midpoint.
     """
     def __init__(self, cycle_bars):
         self.cycle_interval = cycle_bars * SYNCS_PER_BAR
         self.fade_out_at = self.cycle_interval // 2
         self.last_scene = 0  # the latest introduced, so not to repeat it
+        self.last_sync_idx = None
 
-    def check_cycle(self, sync_idx):
-        """Returns a list of messages if a cycle step falls on this sync,
-        otherwise None."""
+    def step(self, sync_idx):
+        """The messages for the cycle step falling on this sync (empty if
+        none). Each sync acts once, however often it's asked: the MIDI input
+        paths call this for every message, and notes share their sync index
+        with the clock tick before them. A repeated midpoint would fade out
+        the scene its first shift had just brought forward, leaving no scene
+        at all."""
+        if sync_idx == self.last_sync_idx:
+            return []
+        self.last_sync_idx = sync_idx
         phase = sync_idx % self.cycle_interval
         if phase == 0:
             self.last_scene = random.choice(
                 [s for s in range(1, NUM_SCENES + 1) if s != self.last_scene])
             return [MsgGotoScene(self.last_scene, bg=True, crossfade=True)]
         if phase == self.fade_out_at:
-            return [MsgGotoScene(0, bg=False, crossfade=True), MsgShiftSlots(-1)]
-        return None
-
-    def check_advance(self, sync_idx):
-        """Returns a MsgAdvanceSceneState if we're at the halfway point between scene changes."""
-        if (self.cycle_interval != 0 and sync_idx % self.cycle_interval == self.cycle_interval // 2):
-            return MsgAdvanceSceneState(1)
-        else:
-            return None
+            return [MsgGotoScene(0, bg=False, crossfade=True), MsgShiftSlots(-1),
+                    MsgAdvanceSceneState(1)]
+        return []
 
 
 def to_hex(st):
@@ -289,13 +292,8 @@ class RtMidiInputHandler:
             self.broadcast(ws_msg)
 
         if self.scene_cycler:
-            cycle_msgs = self.scene_cycler.check_cycle(clock_tracker.cur_sync_idx)
-            if cycle_msgs:
-                for msg in cycle_msgs:
-                    self.broadcast(msg)
-            advance_msg = self.scene_cycler.check_advance(clock_tracker.cur_sync_idx)
-            if advance_msg:
-                self.broadcast(advance_msg)
+            for msg in self.scene_cycler.step(clock_tracker.cur_sync_idx):
+                self.broadcast(msg)
 
 
     def translate_midi_msg(self, midi_msg):
@@ -552,13 +550,8 @@ async def main_loop_serial(serial_device, msg_queue, cycle=0):
             msg_queue.put_nowait(ws_msg)
 
         if scene_cycler:
-            cycle_msgs = scene_cycler.check_cycle(clock_tracker.cur_sync_idx)
-            if cycle_msgs:
-                for msg in cycle_msgs:
-                    broadcast(msg)
-            advance_msg = scene_cycler.check_advance(clock_tracker.cur_sync_idx)
-            if advance_msg:
-                broadcast(advance_msg)
+            for msg in scene_cycler.step(clock_tracker.cur_sync_idx):
+                broadcast(msg)
 
 
 class TempoControl:
@@ -709,13 +702,8 @@ async def main_loop_fake(tempo, cycle=0):
         broadcast(sync_msg)
 
         if scene_cycler:
-            cycle_msgs = scene_cycler.check_cycle(sync_idx)
-            if cycle_msgs:
-                for msg in cycle_msgs:
-                    broadcast(msg)
-            advance_msg = scene_cycler.check_advance(sync_idx)
-            if advance_msg:
-                broadcast(advance_msg)
+            for msg in scene_cycler.step(sync_idx):
+                broadcast(msg)
         new_beat_idx = sync_idx // 6
         if new_beat_idx != beat_idx:
             beat_idx = new_beat_idx

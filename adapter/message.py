@@ -25,6 +25,15 @@ class Msg:
         PING = 12
         BEAT_MODE = 13
         SHIFT_SLOTS = 14
+        # Between tilt_control.py and the phone tilt page (web/tilt.js) only;
+        # the main frontend never sees them.
+        TILT_ASSIGN = 15
+        TILT = 16
+        TILT_CYCLE = 17
+        # Frontend -> controller adapters: the scenes it can show and which
+        # are in front (see MsgSceneMenu).
+        SCENE_MENU = 18
+        TILT_SCENE = 19
 
     def __init__(self, msg_type):
         self.msg_type = msg_type
@@ -159,3 +168,64 @@ class MsgPose(Msg):
     def __init__(self, skeletons):
         super().__init__(Msg.Type.POSE)
         self.skeletons = skeletons
+
+
+class MsgTiltAssign(Msg):
+    # tilt_control.py -> one phone: the knobs its ball now drives, each a knob
+    # index (0-7, as MsgControlChange's wheel_idx) or None for an axis that
+    # drives nothing, with a short name for the phone to show beside it. Sent
+    # on connect and whenever the phone's assignment changes (e.g. promoted
+    # from waiting when another phone leaves).
+    def __init__(self, x_knob, y_knob, x_name, y_name):
+        super().__init__(Msg.Type.TILT_ASSIGN)
+        self.x_knob = x_knob
+        self.y_knob = y_knob
+        self.x_name = x_name
+        self.y_name = y_name
+
+
+class MsgTilt(Msg):
+    # Phone -> tilt_control.py: the ball's position along each axis as the
+    # assigned knob's normalized [0, 1] value (0 = left/bottom wall, 0.5 =
+    # centred, 1 = right/top wall), or None for an unassigned axis. Built by
+    # web/tilt.js; defined here to document the schema.
+    def __init__(self, x, y):
+        super().__init__(Msg.Type.TILT)
+        self.x = x
+        self.y = y
+
+
+class MsgTiltCycle(Msg):
+    # Phone -> tilt_control.py: step one axis ("x" or "y") on to the next
+    # knob no other phone drives (step 1) or the previous one (-1), through
+    # none at the wrap. Answered with a MsgTiltAssign. Built by web/tilt.js
+    # when an axis label is tapped; defined here to document the schema.
+    def __init__(self, axis, step):
+        super().__init__(Msg.Type.TILT_CYCLE)
+        self.axis = axis
+        self.step = step
+
+
+class MsgSceneMenu(Msg):
+    # Frontend (main.js report_scenes) -> controller adapters, on its
+    # controller sockets: `names`, each scene's shortname by index ("" for 0,
+    # blank), and the scene in each front slot, `fg` (slot 0) and `bg` (slot
+    # 1), 0 for none. Sent as each controller connects and whenever fg or bg
+    # changes, for tilt_control.py's phone scene menus. Defined here to
+    # document the schema.
+    def __init__(self, names, fg, bg):
+        super().__init__(Msg.Type.SCENE_MENU)
+        self.names = names
+        self.fg = fg
+        self.bg = bg
+
+
+class MsgTiltScene(Msg):
+    # Phone -> tilt_control.py: show scene index `scene` (0 = none) in the
+    # foreground (`bg` false) or background slot, picked from the page's scene
+    # menus. Forwarded to the frontend as a MsgGotoScene. Built by
+    # web/tilt.js; defined here to document the schema.
+    def __init__(self, scene, bg):
+        super().__init__(Msg.Type.TILT_SCENE)
+        self.scene = scene
+        self.bg = bg

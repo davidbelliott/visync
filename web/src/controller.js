@@ -2,6 +2,9 @@
 const MSG_TYPE_CONTROL_CHANGE = 8;
 // Message type for a full pose skeleton (see adapter/message.py's MsgPose).
 const MSG_TYPE_POSE = 9;
+// Message type for a scene change (MsgGotoScene), as the relay sends: a
+// controller can pick scenes too (tilt_control.py's phone scene menus).
+const MSG_TYPE_GOTO_SCENE = 2;
 
 // Knobs the app exposes, numbered like apc40_control.py: the eight top
 // device knobs (assignments in controller_map.js).
@@ -83,6 +86,8 @@ export class WebsocketController {
     connect() {
         this.socket = new WebSocket(this.url);
         this.socket.addEventListener('message', (e) => this.on_message(e));
+        // Tell the adapter which scenes there are (see report_scenes).
+        this.socket.addEventListener('open', () => this.context.report_scenes(this));
         this.socket.addEventListener('close', () => {
             // A gone adapter's last values are stale: forget them so the
             // mixer stops following them (the knobs hold where they are).
@@ -106,6 +111,15 @@ export class WebsocketController {
             this.set_value(msg.wheel_idx, msg.value);
         } else if (msg.msg_type == MSG_TYPE_POSE) {
             this.context.handle_pose(msg.skeletons);
+        } else if (msg.msg_type == MSG_TYPE_GOTO_SCENE) {
+            this.context.change_scene(msg.scene, msg.bg, msg.crossfade ?? false);
+        }
+    }
+
+    // Send `msg` (an object, JSON-encoded here) to the adapter, if connected.
+    send(msg) {
+        if (this.socket.readyState === WebSocket.OPEN) {
+            this.socket.send(JSON.stringify(msg));
         }
     }
 }

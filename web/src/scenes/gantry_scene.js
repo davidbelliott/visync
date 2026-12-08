@@ -68,9 +68,13 @@ const PITCH_BASE = ISOMETRIC_TILT;
 const COLOR_A = new THREE.Color("magenta");
 const COLOR_B = new THREE.Color("blue");
 
-// There is one global target block. After each strike it becomes the struck
-// block plus the targeting vector, and the gantry that can get there soonest
-// without crossing a neighbour's bridge strikes it on the next kick.
+// There is one global target block. After each strike it becomes the block
+// under the impact plus the targeting vector, and the gantry that can get
+// there soonest without crossing a neighbour's bridge (the assignee) heads
+// for it. It strikes on the next kick wherever it has got to: on the target
+// if it made it, short of or past it if not. The ripples spread from the
+// exact point of impact, and the next target is aimed from the block under
+// it, so a hit off the target just carries the action on from there.
 //
 // Crane motion: the bridge (rows, z) and trolley (columns, x) each follow
 // their own eased curve. A relaxed move of d cells takes TRAVEL_BASE_S +
@@ -82,23 +86,13 @@ const BRIDGE_MAX_CELLS_PER_S = 5;
 const TROLLEY_MAX_CELLS_PER_S = 6;
 // The assignee hurries when the beat needs it, arriving TRAVEL_SAFETY_S before
 // the next predicted touchdown at least MIN_TRAVEL_S away, but never peaking
-// above MAX_HURRY_CELLS_PER_S (it misses the kick instead).
+// above MAX_HURRY_CELLS_PER_S (it strikes short instead).
 const TRAVEL_SAFETY_S = 0.05;
 const MIN_TRAVEL_S = 0.2;
 const MAX_HURRY_CELLS_PER_S = 16;
 // Once kicks are coming, the assignee passes over the target at the predicted
-// touchdown still moving, so successive strikes flow. A kick strikes if it is
-// over the block within STRIKE_TOLERANCE_S of touchdown, re-timing the pass
-// for errors up to RETIME_MAX_S, or whenever it can reach the block within the
-// drop at RETIME_CELLS_PER_S (an uneven kick pattern lands off the predicted
-// grid, often while it is passing right over the block; capping the speed
-// keeps the correction a small nudge, not a lurch: 6 recovers most such
-// near misses without peaking above the gantries' usual top speeds);
-// otherwise it skips. A pass can overshoot by its speed x OVERSHOOT_S, which
-// neighbours keep clear of.
-const STRIKE_TOLERANCE_S = 0.05;
-const RETIME_MAX_S = 0.1;
-const RETIME_CELLS_PER_S = 6;
+// touchdown still moving, so successive strikes flow. A pass can overshoot
+// by its speed x OVERSHOOT_S, which neighbours keep clear of.
 const OVERSHOOT_S = 0.25;
 // Touchdowns are predicted from the kicks: phase from the latest one, period
 // from the median of the last KICK_HISTORY intervals in range (else the bpm).
@@ -116,13 +110,6 @@ const GRID_STREAK = 3;
 // Kick touchdowns closer together than this are one kick (two drum tracks
 // both mapped to the kick, e.g. channels 1 and 5, hitting together), s.
 const KICK_MERGE_S = 0.03;
-// A kick the assignee can't make is struck by another gantry already over a
-// block: within FALLBACK_SNAP_CELLS of its centre on both axes and moving
-// slower than FALLBACK_MAX_CELLS_PER_S (so the paddle lands on it). It's an
-// extra hit on that block: effects only, the target stays put. Idle gantries
-// at rest in formation sit exactly over blocks, so this catches them.
-const FALLBACK_SNAP_CELLS = 0.2;
-const FALLBACK_MAX_CELLS_PER_S = 3;
 // Idle gantries glide (critically damped, settling in ~IDLE_SMOOTH_S) towards
 // a formation spot that moves with the action, led by the action's velocity
 // (smoothed over ACTION_VEL_SMOOTH_S) so they cruise with it, not behind.
@@ -131,16 +118,17 @@ const IDLE_MAX_CELLS_PER_S = 12;
 const ACTION_VEL_SMOOTH_S = 0.3;
 
 // Paddle height h: 0 = up, 1 = on the block. Paddles stay fully up; a kick
-// slams one from there onto the block in one stroke over the drop time
-// (MAX_POUND_S, shrunk towards MIN_POUND_S when there's no lookahead), from
+// slams one from there onto the block in one stroke over the drop time, from
 // rest to exactly STRIKE_SPEED at contact (accelerating into it from a long
 // drop, easing into it from a short one), after which it glides back up
-// (PADDLE_SMOOTH_S). SLAM_GRACE_S: how long the assignee may coast past its
+// (PADDLE_SMOOTH_S). The drop is MAX_POUND_S, or all the lookahead the kick
+// gives if that's less, so it always touches down on the beat: in immediate
+// mode (no lookahead) it's no time at all, the paddle snapping onto the block
+// on the next frame. SLAM_GRACE_S: how long the assignee may coast past its
 // target without a kick before easing back onto it.
 const SLAM_GRACE_S = 0.1;
 const PADDLE_SMOOTH_S = 0.1;
 const MAX_POUND_S = 0.15;
-const MIN_POUND_S = 0.06;
 
 // GANTRY_COUNT gantries, bridges FORMATION_ROWS apart when idle (centred on
 // the action, so the middle ones tend to strike) and at least MIN_ROW_GAP
@@ -259,9 +247,6 @@ class Gantry {
         this.goal_x = 0;
         this.goal_z = 0;
         this.yield_until = -Infinity;   // scene clock s; making way (plan_swap)
-        // [row, col] of an extra hit in progress (see FALLBACK_SNAP_CELLS),
-        // else null: the block it's striking, wherever the target is.
-        this.extra_cell = null;
     }
 
     // Jump straight to (x, z), at rest.
@@ -301,15 +286,16 @@ class Gantry {
         }
         this.x_beam.position.z = this.mover.position.z;
 
-        // Bottom out on the top of the block the paddle would strike, as it
-        // stands now.
-        const [row, col] = this.scene.strike_cell(this);
-        this.paddle_down_y = this.paddle_contact_y + this.scene.ripples.height(row, col);
+        // Bottom out on the top of the block under the paddle, as it stands
+        // now.
+        this.paddle_down_y = this.paddle_contact_y + this.scene.ripples.height(
+            Math.round(this.row()), Math.round(this.col()));
 
         // Impact effects fire on the frame the slam reaches the block, so the
         // block never moves before it's hit.
         if (this.striking) {
-            const u = Math.min(1, this.pound_clock.getElapsedTime() / this.pound_secs);
+            const u = this.pound_secs > 0 ?
+                Math.min(1, this.pound_clock.getElapsedTime() / this.pound_secs) : 1;
             // From rest to slope slam_k at contact (see start_pound).
             const k = this.slam_k;
             this.paddle_h = this.slam_from + (1 - this.slam_from) * ((k - 2) * u + 3 - k) * u * u;
@@ -334,21 +320,13 @@ class Gantry {
         this.bridge.set_target(z, end_vel.z);
     }
 
-    // Seconds until over the target: negative once coasting past it.
-    secs_to_pass() {
-        const remaining = this.move_remaining_secs();
-        return remaining > 0 ? remaining : -this.coast_secs();
+    // Fractional logical row / column under the paddle.
+    row() {
+        return this.mover.position.z / CELL;
     }
 
-    // Re-time the current pass to be over the target in `secs`, keeping the
-    // onward velocity. False (unchanged) if the hurry cap can't make it.
-    retime_pass(secs) {
-        const x = this.end_sweep_pos.x, z = this.end_sweep_pos.z;
-        if (min_move_secs(this.cells_to(x, z), MAX_HURRY_CELLS_PER_S) > secs + STRIKE_TOLERANCE_S) {
-            return false;
-        }
-        this.pass_through(x, z, secs, { x: this.trolley.to_vel, z: this.bridge.to_vel });
-        return true;
+    col() {
+        return this.mover.position.x / CELL;
     }
 
     at_rest_on_target() {
@@ -394,7 +372,7 @@ class Gantry {
     // h(u) = (k - 2) u^3 + (3 - k) u^2 of the stroke left: from rest (h'(0) =
     // 0) to the block (h(1) = 1) at slope k, so speed k * stroke / drop_secs;
     // k solved for STRIKE_SPEED, and kept to 0..3, where h rises monotonically
-    // (2 is a plain u^2).
+    // (2 is a plain u^2). drop_secs 0 snaps it down on the next frame.
     start_pound(drop_secs) {
         this.touchdown_s = this.scene.clock.getElapsedTime() + drop_secs;
         this.pound_secs = drop_secs;
@@ -545,7 +523,7 @@ export class GantryScene extends Scene {
 
         // Targeting. `assignee` is the gantry heading for the target (null
         // while none can reach it); `struck` is null until the first strike.
-        this.target = [Math.round(this.row_of(this.gantries[0])), 0];
+        this.target = [Math.round(this.gantries[0].row()), 0];
         this.struck = null;
         this.assignee = null;
         this.last_striker = null;
@@ -746,92 +724,40 @@ export class GantryScene extends Scene {
         geom.attributes.color.needsUpdate = true;
     }
 
-    // Kick: if the assignee will be over the target at touchdown, it strikes,
-    // the drop timed to touch down on the beat; if it can't, a gantry already
-    // over a block lands an extra hit there (see FALLBACK_SNAP_CELLS).
+    // Kick: the assignee slams down wherever it is, timed to touch down on
+    // the beat (see MAX_POUND_S).
     handle_beat(t, channel) {
         this.spark_pool.handle_beat(t, channel);
         if (channel != 1) {
             return;
         }
         const delay = this.get_beat_delay();
-        const drop_secs = clamp(delay, MIN_POUND_S, MAX_POUND_S);
-        if (!this.record_kick(this.clock.getElapsedTime() + Math.max(delay, drop_secs))) {
+        const drop_secs = Math.min(delay, MAX_POUND_S);
+        if (!this.record_kick(this.clock.getElapsedTime() + delay)) {
             return;
         }
         setTimeout(() => {
             const g = this.assignee;
-            if (g !== null && !g.striking && this.can_strike_target(g, drop_secs)) {
+            if (g !== null && !g.striking) {
                 g.start_pound(drop_secs);
-                return;
-            }
-            const f = this.fallback_striker();
-            if (f !== null) {
-                f.extra_cell = [Math.round(f.mover.position.z / CELL),
-                    Math.round(f.mover.position.x / CELL)];
-                f.start_pound(drop_secs);
             }
         }, Math.max(0, delay - drop_secs) * 1000);
     }
 
-    // Whether assignee g can strike the target drop_secs from now: at rest on
-    // it, passing over it then, or close enough in time or space to re-time
-    // its pass (which it then does).
-    can_strike_target(g, drop_secs) {
-        const late_s = Math.abs(g.secs_to_pass() - drop_secs);
-        const near = g.cells_to(this.target[1] * CELL, this.target[0] * CELL) <=
-            RETIME_CELLS_PER_S * drop_secs;
-        return g.at_rest_on_target() || late_s <= STRIKE_TOLERANCE_S ||
-            ((late_s <= RETIME_MAX_S || near) && g.retime_pass(drop_secs));
-    }
-
-    // The gantry best placed over a block to land an extra hit (closest to a
-    // block's centre, within FALLBACK_SNAP_CELLS and moving slowly enough), or
-    // null if none is.
-    fallback_striker() {
-        let best = null, best_off = FALLBACK_SNAP_CELLS;
-        for (const g of this.gantries) {
-            if (g.striking ||
-                    Math.hypot(g.trolley.vel, g.bridge.vel) > FALLBACK_MAX_CELLS_PER_S * CELL) {
-                continue;
-            }
-            const cx = g.mover.position.x / CELL, cz = g.mover.position.z / CELL;
-            const off = Math.max(Math.abs(cx - Math.round(cx)), Math.abs(cz - Math.round(cz)));
-            if (off <= best_off) {
-                best = g;
-                best_off = off;
-            }
-        }
-        return best;
-    }
-
-    // Paddle touchdown: effects at the struck block, and the next target
-    // straight away so another gantry can set off while this one lifts. An
-    // extra hit off the target is only the effects.
+    // Paddle touchdown: ripples from the exact point of impact, sparks
+    // thrown from it, the block under it stamped and trailed, and the next
+    // target aimed from that block straight away, so another gantry can set
+    // off while this one lifts.
     on_contact(g) {
-        const [row, col] = this.strike_cell(g);
-        g.extra_cell = null;
-        this.create_sparks(col * CELL, row * CELL, g.trolley.vel, g.bridge.vel);
+        const row = g.row(), col = g.col();
+        const cell = [Math.round(row), Math.round(col)];
+        this.create_sparks(g.mover.position.x, g.mover.position.z, g.trolley.vel, g.bridge.vel);
         this.ripples.add(row, col);
-        this.stamp_at(row, col);
-        if (row != this.target[0] || col != this.target[1]) {
-            return;
-        }
+        this.stamp_at(...cell);
         this.last_striker = g;
-        this.add_trail_point(row, col);
-        this.struck = [row, col];
+        this.add_trail_point(...cell);
+        this.struck = cell;
         this.set_target(this.aim_from(this.struck));
-    }
-
-    // The block gantry g strikes: an extra hit's block; the assignee its
-    // target (it may be passing over it, so exactly there); any other the
-    // one under it.
-    strike_cell(g) {
-        if (g.extra_cell !== null) {
-            return g.extra_cell;
-        }
-        return g === this.assignee ? this.target :
-            [Math.round(g.mover.position.z / CELL), Math.round(g.mover.position.x / CELL)];
     }
 
     // The struck block plus the targeting vector, rounded to a cell.
@@ -905,10 +831,10 @@ export class GantryScene extends Scene {
                 return null;
             }
         }
-        const inner_travel = Math.max(0, (row - this.row_of(inner)) * dir);
-        const yield_row = this.row_of(best) + dir * Math.max(inner_travel,
-            (row - this.row_of(best)) * dir + MIN_ROW_GAP);
-        if (min_move_secs(Math.abs(yield_row - this.row_of(best)), SWAP_CELLS_PER_S) > budget) {
+        const inner_travel = Math.max(0, (row - inner.row()) * dir);
+        const yield_row = best.row() + dir * Math.max(inner_travel,
+            (row - best.row()) * dir + MIN_ROW_GAP);
+        if (min_move_secs(Math.abs(yield_row - best.row()), SWAP_CELLS_PER_S) > budget) {
             return null;
         }
         const beyond = this.gantries[k + dir];
@@ -1070,7 +996,7 @@ export class GantryScene extends Scene {
                 continue;
             }
             const [lo, hi] = this.row_limits(i);
-            const home = lo <= hi ? clamp(lead_row + (i - centre) * FORMATION_ROWS, lo, hi) : this.row_of(g);
+            const home = lo <= hi ? clamp(lead_row + (i - centre) * FORMATION_ROWS, lo, hi) : g.row();
             g.tracking = true;
             g.goal_x = ready_x;
             g.goal_z = home * CELL;
@@ -1078,15 +1004,10 @@ export class GantryScene extends Scene {
         }
     }
 
-    // Fractional row under a gantry's bridge.
-    row_of(g) {
-        return g.mover.position.z / CELL;
-    }
-
     // [min, max] rows g may occupy on its current move, including a
     // pass-through's overshoot.
     row_span(g) {
-        const now = this.row_of(g);
+        const now = g.row();
         const target = g.end_sweep_pos.z / CELL;
         const coast = g.bridge.to_vel * OVERSHOOT_S / CELL;
         return [Math.min(now, target, target + coast), Math.max(now, target, target + coast)];
@@ -1124,9 +1045,6 @@ export class GantryScene extends Scene {
         const offset = new THREE.Vector3(-d_col * CELL, 0, -d_row * CELL);
         for (const g of this.gantries) {
             g.shift(offset);
-            if (g.extra_cell !== null) {
-                g.extra_cell = [g.extra_cell[0] - d_row, g.extra_cell[1] - d_col];
-            }
         }
         for (const s of this.spark_pool.sparks) {
             s.position.add(offset);

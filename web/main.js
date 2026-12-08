@@ -89,6 +89,9 @@ const MSG_TYPE_BEAT_MODE = 13;
 // Move every slot's scene one place (see adapter/message.py's MsgShiftSlots
 // and shift_slots below); the adapter's scene cycler sends it.
 const MSG_TYPE_SHIFT_SLOTS = 14;
+// Sent to the controller adapters: the scene list and the front two slots'
+// scenes (see adapter/message.py's MsgSceneMenu and report_scenes below).
+const MSG_TYPE_SCENE_MENU = 18;
 
 // Widths the header's fixed fields are padded to, so the '|' separators hold
 // still as values change (#header is white-space: pre). The scene list sits
@@ -503,12 +506,10 @@ class GraphicsContext {
             [21, new VectorFieldScene(this)],
             [22, new CellularAutomataScene(this)],
             [23, new DrumKitScene(this)],
-            [24, new DebugScene(this)],
-            [25, new PoseScene(this)],
             // The cube fractal scene's old background: knob A sizes the hexes
             // (render-buffer px between centres, 15..100, at 40 until moved),
             // knob B the swirl (0..1, at the original 0.5 until moved).
-            [26, new ShaderScene(this, 'glsl/hex_background.frag', {
+            [24, new ShaderScene(this, 'glsl/hex_background.frag', {
                 shortname: 'hexbg',
                 textures: { palette: 'img/romaO.png' },
                 knobs: [
@@ -518,7 +519,9 @@ class GraphicsContext {
                         transform: (v) => v },
                 ],
             })],
-            [27, new BrainMazeScene(this)],
+            [25, new BrainMazeScene(this)],
+            [26, new DebugScene(this)],
+            [27, new PoseScene(this)],
 
             //[22, new ShaderScene(this, "glsl/chunks/texture1.frag")],
         ]);
@@ -547,6 +550,9 @@ class GraphicsContext {
         this.slots = Array.from({ length: NUM_SLOTS },
             () => ({ scene: undefined, outgoing: undefined, fade: 1 }));
         this.hud_blink_on = false;  // which side of a crossfade the header shows
+        // The fg/bg scenes last reported to the controllers (see
+        // report_scenes), as "fg,bg", to only send on a change.
+        this.reported_scenes = null;
         // Direction of a MsgShiftSlots waiting for the slot it vacates to
         // finish fading out, 0 if none (see request_shift).
         this.pending_shift = 0;
@@ -732,6 +738,12 @@ class GraphicsContext {
             }
         }
         return layers.reverse();
+    }
+
+    // Whether scene is on screen (in any slot, incoming or outgoing). For
+    // scenes acting on handle_sync, which every scene gets, shown or not.
+    is_shown(scene) {
+        return this.visible_layers().some(({ idx }) => this.scenes.get(idx) === scene);
     }
 
     // Call fn(scene) once for each scene on screen, front to back: each
@@ -1219,6 +1231,30 @@ class GraphicsContext {
             shown.push(entry(this.active_slot, ''));
         }
         document.getElementById('scenes').innerHTML = shown.join('+<wbr>');
+        this.report_scenes();
+    }
+
+    // Tell the controller adapters every registered scene (index ->
+    // shortname, "" for 0, none, and any gap) and which are in the front
+    // two slots, for menus such as tilt_control.py's phone ones: to
+    // `controller` alone as it connects, otherwise to both whenever fg or bg
+    // changes.
+    report_scenes(controller = null) {
+        const fg = this.slots[0].scene ?? 0;
+        const bg = this.slots[1].scene ?? 0;
+        const key = `${fg},${bg}`;
+        if (controller === null && key === this.reported_scenes) {
+            return;
+        }
+        this.reported_scenes = key;
+        const names = [];
+        for (let i = 0; i <= Math.max(...this.scenes.keys()); i++) {
+            names.push(this.scenes.get(i)?.shortname ?? '');
+        }
+        const msg = { msg_type: MSG_TYPE_SCENE_MENU, t: Date.now() / 1000, names, fg, bg };
+        for (const c of controller ? [controller] : [this.human_controller, this.bot_controller]) {
+            c.send(msg);
+        }
     }
 
     // The act currently playing, from MsgPerformer.

@@ -14,6 +14,13 @@ const MAX_CUBES = 256;
 const CUBE_EDGE_COUNT = 12;
 var CUBE_VERT_COUNT = 24; // EdgesGeometry emits 2 vertices per edge
 const CUBE_LIFETIME = 4.0;
+// Cube spawned per drum channel, by edge length (world units; field arrows
+// are SPACING apart): a large one on the kick (1), small ones on the
+// hi-hats (closed 9, open 10). Other channels spawn nothing.
+const KICK_CUBE_SIZE = 2;
+const HAT_CUBE_SIZE = 0.1;
+const CUBE_SIZE_BY_CHANNEL = new Map([
+  [1, KICK_CUBE_SIZE], [9, HAT_CUBE_SIZE], [10, HAT_CUBE_SIZE]]);
 
 const TRACER_INTERVAL  = 0.01;
 const TRACER_LIFETIME  = 0.10;
@@ -138,13 +145,15 @@ export class VectorFieldComponent extends Component {
 
     this.update_field_pointers();
 
-    /* ───────────────── TEMPLATE CUBE GEOMETRY (hidden) ─────────────────
-       Used only to get the default vertex positions (EdgesGeometry layout). */
-    this.geomsPerChannel = [
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(0.1, 0.1, 0.1)),
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(2, 2, 2)),
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(0.1, 0.1, 0.1))];
+    /* ───────────────── TEMPLATE CUBE VERTICES ─────────────────
+       Each spawning channel's cube edge vertices (EdgesGeometry layout),
+       copied into the pool on spawn. */
+    this.cubeTemplates = new Map();
+    for (const [channel, size] of CUBE_SIZE_BY_CHANNEL) {
+      const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(size, size, size));
+      this.cubeTemplates.set(channel, edges.getAttribute('position').array);
+      edges.dispose();
+    }
 
     const cube_material = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false });
 
@@ -266,15 +275,10 @@ this.tracerGeom.setAttribute('tracerOpacity',
   _cubeOffset(cubeIdx) { return cubeIdx * CUBE_VERT_COUNT * 3; }
   _edgeOffset(cubeIdx) { return cubeIdx * CUBE_EDGE_COUNT * 3; }
 
-  _spawnCubeFromTemplate(slot, channel) {
+  _spawnCubeFromTemplate(slot, template) {
     // copy default positions into cubePos, zero velocities
-    if (channel >= this.geomsPerChannel.length) {
-        return;
-    }
-    const p = this.geomsPerChannel[channel - 1].getAttribute('position');
-    const default_pos = p.array.slice();
     const dstPosOff = this._cubeOffset(slot);
-    this.cubePos.set(default_pos, dstPosOff);
+    this.cubePos.set(template, dstPosOff);
     this.cubeVel.fill(0, dstPosOff, dstPosOff + CUBE_VERT_COUNT * 3);
 
     this.cubeActive[slot] = true;
@@ -517,10 +521,13 @@ update_field_pointers() {
 
   /* ──────────────── BEAT / SYNC ──────────────── */
   handle_beat(latency, channel) {
+    const template = this.cubeTemplates.get(channel);
+    if (template === undefined) {
+      return;
+    }
     const delay = this.parent ? this.parent.get_beat_delay() : 0;
     setTimeout(() => {
-        const slot = this.nextCube;
-        this._spawnCubeFromTemplate(slot, channel);
+        this._spawnCubeFromTemplate(this.nextCube, template);
         this.nextCube = (this.nextCube + 1) % MAX_CUBES;
     }, delay * 1000);
   }

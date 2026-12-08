@@ -45,6 +45,9 @@ const STATE_PROGRESS = [0, 0.5, 1];
 // fades in over this much width, world units, so splitting a faded cube
 // doesn't darken it in a step; a tenth of a cube, too thin to see into.
 const SLAB_FADE_IN_WIDTH = 0.1 * CUBE_SIZE;
+// true: kick on every quarter note of the MIDI clock, ignoring drum notes.
+// false: kick on the kick drum (beat channel 1).
+const KICK_ON_QUARTERS = true;
 // Each kick moves to the next state over this many beats, starting KICK_LEAD
 // beats before the (latency-compensated) beat. At 1, kicks on every beat
 // chain into one unbroken motion.
@@ -418,11 +421,24 @@ export class CubeFractalScene extends Scene {
         edges.set_color(idx, color, alpha);
     }
 
+    // Called as each quarter sounds (see main.js handle_sync), so the next
+    // one is a beat away: kick KICK_LEAD beats before it, a lookahead the
+    // clock gives in either beat mode.
     handle_sync(t, bpm, beat) {
+        if (!KICK_ON_QUARTERS) {
+            return;
+        }
+        const beat_s = 60 / this.get_local_bpm();
+        setTimeout(() => {
+            // Every scene gets the clock; only the shown fractal moves.
+            if (this.context.is_shown(this)) {
+                this.kick();
+            }
+        }, (1 - KICK_LEAD) * beat_s * 1000);
     }
 
     handle_beat(t, channel) {
-        if (channel == 1) {
+        if (!KICK_ON_QUARTERS && channel == 1) {
             const beat_s = 60 / this.get_local_bpm();
             const early_s = this.get_beat_delay() - KICK_LEAD * beat_s;
             if (early_s >= 0) {

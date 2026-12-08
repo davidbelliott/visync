@@ -148,3 +148,76 @@ canvas {
     cursor: pointer;
 }
 
+
+/* The phone tilt controller page (tilt.html): one fixed full-screen canvas,
+   so stop the page scrolling, bouncing or zooming under the finger. */
+body.tilt {
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+/* An axis's knob readout (see tilt.html), boxed like an instrument legend. */
+.tilt-axis-label {
+    position: fixed;
+    padding: 2px 6px;
+    border: 1px solid var(--muted);
+    color: var(--muted);
+    white-space: pre;
+    pointer-events: none;
+    z-index: 0;
+}
+
+.tilt-axis-label.emph {
+    border-color: var(--primary);
+    color: var(--primary);
+}
+
+/* Layering: the labels under the (transparent) canvas, so the ball rolls over
+   them, and the header over everything. */
+body.tilt canvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 1;
+    cursor: default;
+}
+
+body.tilt #header {
+    z-index: 2;
+}
+
+/* A scene menu (tilt.html), outlined like the box's wireframe: the slot, the
+   scene's name filling the middle, and the drop-down mark. Above the canvas,
+   so taps reach it rather than the ball. */
+.tilt-menu {
+    position: fixed;
+    display: flex;
+    align-items: center;
+    gap: 1ch;
+    padding: 0 1ch;
+    border: 1px solid var(--base-light);
+    white-space: pre;
+    z-index: 2;
+}
+
+.tilt-menu-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* The native select, stretched invisibly over the menu so a tap anywhere
+   opens the phone's own picker. 16px text: iOS zooms into smaller fields. */
+.tilt-menu select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    font-size: 16px;
+    -webkit-appearance: none;
+    appearance: none;
+}

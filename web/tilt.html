@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <!-- No pinch zoom: every touch on this page is input. -->
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+        <meta name="theme-color" content="#000000">
+        <title>BAZNOQ.VIZ KNOBS</title>
+    </head>
+    <body class="tilt">
+        <!-- The main app's header (index.html) cut down to its first field:
+             the performer, from the relay via tilt_control.py, and the
+             indicator (#conn), pulsing on the beat while connected and
+             spinning while not. Filled by tilt.js. -->
+        <div id="header"><span class="emph">&gt; </span><span class="emph" id="performer">VISYNC</span> <span class="muted" id="conn">&#x2598;</span></div>
+        <!-- One label per axis, pinned by tilt.js to the end of that axis on
+             the box floor: `<nn> <name>`, the knob numbered 01-08 as in the
+             main app's footer. Orange while the axis drives a knob, grey when not. Tap one
+             to step its axis on to the next knob no other phone has. -->
+        <div class="tilt-axis-label" id="x-label"></div>
+        <div class="tilt-axis-label" id="y-label"></div>
+        <!-- Foreground and background scene menus, laid out under the box by
+             tilt.js (place_menus): the slot, its scene's shortname, and a
+             native select over the lot (invisible) that opens the phone's
+             picker; filled from the frontend's scene list. -->
+        <div class="tilt-menu" id="fg-menu"><span class="emph">FG</span><span class="tilt-menu-name">----</span><span class="muted">&#x25BE;</span><select></select></div>
+        <div class="tilt-menu" id="bg-menu"><span class="emph">BG</span><span class="tilt-menu-name">----</span><span class="muted">&#x25BE;</span><select></select></div>
+        <script type="module" src="/tilt.js"></script>
+    </body>
+</html>

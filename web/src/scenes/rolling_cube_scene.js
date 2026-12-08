@@ -5,6 +5,17 @@ import {
 } from '../util.js';
 import { InstancedGeometryCollection } from '../instanced_geom.js';
 
+// The grid is a subtle grey, its opacity a smooth wave between OPACITY_MIN
+// and OPACITY_MAX travelling outward from the cube: one crest every
+// WAVE_PERIOD_BEATS (two bars: a slow drift under the per-beat rolls) and
+// WAVE_LENGTH world units apart (a little over the frame's height, so about
+// one crest shows). Quiet enough that the white cube leads.
+const LINE_GRAY = new THREE.Color(0.6, 0.6, 0.6);    // linear RGB, 0..1
+const OPACITY_MIN = 0.15;
+const OPACITY_MAX = 0.6;
+const WAVE_PERIOD_BEATS = 8;
+const WAVE_LENGTH = 12;
+
 export class RollingCubeScene extends Scene {
     constructor(context) {
         super(context, 'rollingcube', 2);
@@ -52,7 +63,6 @@ export class RollingCubeScene extends Scene {
         this.tmp_axis = new THREE.Vector3();
         this.tmp_vec = new THREE.Vector3();
         this.tmp_scale = new THREE.Vector3();
-        this.tmp_color = new THREE.Color();
         this.createPrismInstances();
 
         this.cube_side_len = this.prismSize * 3 / Math.sqrt(2);
@@ -85,13 +95,22 @@ export class RollingCubeScene extends Scene {
 
     createProjectedCube() {
         const geometry = new THREE.BufferGeometry();
-        const material = new THREE.LineBasicMaterial({ color: 'white', depthTest: false });
+        // Drawn over the grid, always: the grid's instanced lines are
+        // transparent, so they render after every opaque object, so this
+        // joins them in the transparent pass, last (renderOrder), ignoring
+        // depth.
+        const material = new THREE.LineBasicMaterial({
+            color: 'white', transparent: true, depthTest: false, depthWrite: false });
 
         // Initialize with placeholder vertices
         const vertices = new Float32Array(24 * 3); // 12 edges, 2 points per edge, 3 coordinates per point
         geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
 
-        return new THREE.LineSegments(geometry, material);
+        const lines = new THREE.LineSegments(geometry, material);
+        lines.renderOrder = 1;
+        // Its bounding sphere would be computed once, from the placeholders.
+        lines.frustumCulled = false;
+        return lines;
     }
 
     updateProjectedCube() {
@@ -249,12 +268,9 @@ export class RollingCubeScene extends Scene {
             //const scale = clamp(0.7 + 0.05 * from_camera.length() * Math.sin(2 * 2 * Math.PI * elapsed_time), 0, 1) ** 2;
             this.prism_collection.set_scale(i, this.tmp_scale.set(scale, scale, 1));
 
-            const saturation = 1.0;
-            const lightness = 0.5;
-
-            const color = this.tmp_color;
-            color.setHSL(Math.sin(1 / 8 * elapsed_color_beats + 0.1 * from_camera.length()), saturation, lightness);
-            this.prism_collection.set_color(i, color);
+            const wave = 0.5 + 0.5 * Math.cos(2 * Math.PI *
+                (elapsed_color_beats / WAVE_PERIOD_BEATS - from_camera.length() / WAVE_LENGTH));
+            this.prism_collection.set_color(i, LINE_GRAY, lerp_scalar(OPACITY_MIN, OPACITY_MAX, wave));
             /*if (from_camera.y > (this.gridSize - 1) * this.prismSize * 1.5) {
                 pos.y -= (this.gridSize * 2) * this.prismSize * 1.5;
                 this.prism_collection.set_pos(i, pos);
